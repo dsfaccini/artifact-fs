@@ -121,9 +121,11 @@ func (s *Store) fetchObjects(ctx context.Context, gitDir string, missing []strin
 		return err
 	}
 	// The fetch downloads every wanted object again, present or not, so it
-	// asks only for the missing ones.
+	// asks only for the missing ones. Each fetch adds a pack, and the auto
+	// maintenance git runs after a fetch would then repack the whole
+	// repository every gc.autoPackLimit batches.
 	_, err = s.runLazyFetchGitInput(ctx, gitDir, []byte(strings.Join(missing, "\n")+"\n"),
-		"-c", "fetch.negotiationAlgorithm=noop", "fetch", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--filter=blob:none", "--stdin", "--", remote)
+		"-c", "fetch.negotiationAlgorithm=noop", "fetch", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--no-auto-maintenance", "--filter=blob:none", "--stdin", "--", remote)
 	return err
 }
 

@@ -249,6 +249,39 @@ func cancelOnFile(path string) (context.Context, context.CancelFunc) {
 	return ctx, cancel
 }
 
+// A batch fetch adds its pack and leaves the repository's packs alone. Git
+// runs auto maintenance after a fetch, and a hydrator fetches once per batch,
+// so with maintenance every gc.autoPackLimit batches would repack the whole
+// repository.
+func TestFetchMissingBlobsSkipsAutoMaintenance(t *testing.T) {
+	t.Parallel()
+	gitDir := filepath.Join(t.TempDir(), "repo.git")
+	run(t, "git", "clone", "-q", "--bare", "--filter=blob:none", gittest.PartialCloneRemote(t, map[string]string{"a.txt": "a\n"}), gitDir)
+	// A second pack makes auto gc due, and maintenance runs in the
+	// foreground, so a fetch that ran it has repacked before it returns.
+	for _, setting := range [][2]string{{"gc.autoPackLimit", "1"}, {"maintenance.autoDetach", "false"}, {"gc.autoDetach", "false"}} {
+		run(t, "git", "--git-dir", gitDir, "config", setting[0], setting[1])
+	}
+	oid := strings.TrimSpace(runOutput(t, "git", "--git-dir", gitDir, "rev-parse", "HEAD:a.txt"))
+	packs := func() int {
+		matches, err := filepath.Glob(filepath.Join(gitDir, "objects", "pack", "*.pack"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(matches)
+	}
+	before := packs()
+	store := New(nil)
+	defer store.Close()
+
+	if err := store.FetchMissingBlobs(context.Background(), model.RepoPaths{ID: "x", Name: "x", GitDir: gitDir}, []string{oid}); err != nil {
+		t.Fatalf("FetchMissingBlobs: %v", err)
+	}
+	if got := packs(); got != before+1 {
+		t.Fatalf("packs = %d, want %d: the clone's packs and the fetch's, unrepacked", got, before+1)
+	}
+}
+
 func TestFetchMissingBlobsKeepsRemoteConfigWhenOriginIsNotThePromisor(t *testing.T) {
 	t.Parallel()
 	remote := gittest.PartialCloneRemote(t, map[string]string{"a.txt": "a\n", "b.txt": "b\n"})
