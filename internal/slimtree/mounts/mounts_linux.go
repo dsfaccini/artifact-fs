@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -142,6 +144,9 @@ func KeyOf(path string) (Key, error) {
 	return Key{ID: id, Dev: unix.Mkdev(e.major, e.minor)}, nil
 }
 
+// holderScanners bounds the goroutines that scan /proc in Holders.
+const holderScanners = 8
+
 // Holders lists each process with its working directory, its root, an open
 // file or a mapping under path on the mount key names, except ignore and its
 // descendants. A process in the directory that a mount at path covers, which
@@ -154,32 +159,70 @@ func Holders(ctx context.Context, path string, key Key, ignore int) ([]Holder, e
 	if err != nil {
 		return nil, err
 	}
-	procs, err := os.ReadDir("/proc")
+	return holdersAt(ctx, "/proc", point, key, ignore, nil)
+}
+
+func holdersAt(ctx context.Context, procRoot, point string, key Key, ignore int, afterReadDir func()) ([]Holder, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	procs, err := os.ReadDir(procRoot)
 	if err != nil {
+		return nil, err
+	}
+	if afterReadDir != nil {
+		afterReadDir()
+	}
+	type scanned struct {
+		pid, parent int
+		known, held bool
+	}
+	found := make([]scanned, len(procs))
+	if workers := min(holderScanners, runtime.GOMAXPROCS(0), len(procs)); workers > 0 {
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Go(func() {
+				for ctx.Err() == nil {
+					i := int(next.Add(1) - 1)
+					if i >= len(procs) {
+						return
+					}
+					name := procs[i].Name()
+					pid, err := strconv.Atoi(name)
+					if err != nil {
+						continue
+					}
+					parent, err := parentPIDAt(procRoot, pid)
+					found[i] = scanned{
+						pid:    pid,
+						parent: parent,
+						known:  err == nil,
+						held:   holds(procRoot+"/"+name, point, key),
+					}
+				}
+			})
+		}
+		wg.Wait()
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	parents := map[int]int{}
 	var pids []int
-	for _, p := range procs {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	for _, f := range found {
+		if f.known {
+			parents[f.pid] = f.parent
 		}
-		pid, err := strconv.Atoi(p.Name())
-		if err != nil {
-			continue
-		}
-		if parent, err := parentPID(pid); err == nil {
-			parents[pid] = parent
-		}
-		if holds("/proc/"+p.Name(), point, key) {
-			pids = append(pids, pid)
+		if f.held {
+			pids = append(pids, f.pid)
 		}
 	}
 	commands := map[int]string{}
 	for _, pid := range pids {
 		for _, p := range []int{pid, parents[pid]} {
 			if _, ok := commands[p]; !ok {
-				data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", p))
+				data, _ := os.ReadFile(fmt.Sprintf("%s/%d/comm", procRoot, p))
 				commands[p] = strings.TrimSpace(string(data))
 			}
 		}
@@ -228,16 +271,20 @@ func holds(proc, path string, key Key) bool {
 func ParentPID(pid int) (int, error) { return parentPID(pid) }
 
 // parentPID returns pid's parent from /proc/<pid>/stat.
-func parentPID(pid int) (int, error) {
-	fields, err := readStat(pid)
+func parentPID(pid int) (int, error) { return parentPIDAt("/proc", pid) }
+
+func parentPIDAt(procRoot string, pid int) (int, error) {
+	fields, err := readStatAt(procRoot, pid)
 	if err != nil {
 		return 0, err
 	}
 	return strconv.Atoi(fields[1])
 }
 
-func readStat(pid int) ([]string, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+func readStat(pid int) ([]string, error) { return readStatAt("/proc", pid) }
+
+func readStatAt(procRoot string, pid int) ([]string, error) {
+	data, err := os.ReadFile(fmt.Sprintf("%s/%d/stat", procRoot, pid))
 	if err != nil {
 		return nil, err
 	}

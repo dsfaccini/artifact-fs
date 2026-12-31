@@ -117,8 +117,11 @@ func removeArtifactFS(ctx context.Context, home *state.Home, probe doctor.Probe,
 				return fmt.Errorf("git status lists changes in %s; commit them, or discard them with slimtree rm --force, which archives its files", r.Path)
 			}
 		}
-		if err := refuseHolders(ctx, r); err != nil {
-			return err
+		// stopDaemon makes the same check before it stops anything.
+		if o.check {
+			if err := refuseHolders(ctx, r); err != nil {
+				return err
+			}
 		}
 	case o.force:
 	case id == "" && !exists(r.Path):
