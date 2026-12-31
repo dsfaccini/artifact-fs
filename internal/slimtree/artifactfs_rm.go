@@ -117,8 +117,11 @@ func removeArtifactFS(ctx context.Context, home *state.Home, probe doctor.Probe,
 				return fmt.Errorf("git status lists changes in %s; commit them, or discard them with slimtree rm --force, which archives its files", r.Path)
 			}
 		}
-		if err := refuseHolders(ctx, r); err != nil {
-			return err
+		// stopDaemon makes the same check before it stops anything.
+		if o.check {
+			if err := refuseHolders(ctx, r); err != nil {
+				return err
+			}
 		}
 	case o.force:
 	case id == "" && !exists(r.Path):
@@ -311,7 +314,8 @@ const (
 // daemon's control socket.
 func writeStateArchive(ctx context.Context, w io.Writer, r state.Record, excludes []string, stderr io.Writer) error {
 	bw := bufio.NewWriterSize(w, archiveWriteBufSize)
-	gz := gzip.NewWriter(bw)
+	gz := newParallelGzip(bw, gzip.DefaultCompression)
+	defer gz.Abort()
 	tw := tar.NewWriter(gz)
 	buf := make([]byte, archiveCopyBufSize)
 	if err := addTree(ctx, tw, r.StateDir, "state", excludedOverlayFiles(ctx, r.StateDir, excludes, stderr), buf); err != nil {

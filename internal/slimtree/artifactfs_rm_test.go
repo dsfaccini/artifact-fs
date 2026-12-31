@@ -2,23 +2,29 @@ package slimtree
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -976,4 +982,327 @@ func TestWriteStateArchivePropagatesFlushError(t *testing.T) {
 	if err := writeStateArchive(t.Context(), failingWriter{err: boom}, r, nil, io.Discard); !errors.Is(err, boom) {
 		t.Fatalf("writeStateArchive error = %v, want %v", err, boom)
 	}
+}
+
+func assertNoParallelGzipGoroutines(t *testing.T) {
+	t.Helper()
+	buf := make([]byte, 64*1024)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			stacks := string(buf[:n])
+			if strings.Contains(stacks, "parallelGzip") {
+				t.Fatalf("leaked parallelGzip goroutine:\n%s", stacks)
+			}
+			return
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+func fillPseudoRandom(dst []byte, seed uint64) {
+	rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+	for i := 0; i < len(dst); i += 8 {
+		v := rng.Uint64()
+		for j := 0; j < 8 && i+j < len(dst); j++ {
+			dst[i+j] = byte(v >> (8 * j))
+		}
+	}
+}
+
+func TestParallelGzipSingleChunkSpawnsNoWorkers(t *testing.T) {
+	exactChunk := make([]byte, gzipChunkSize)
+	fillPseudoRandom(exactChunk, 42)
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{name: "empty", data: nil},
+		{name: "small", data: bytes.Repeat([]byte("hello slimtree\n"), 100)},
+		{name: "exact_chunk", data: exactChunk},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			gz := newParallelGzip(&out, gzip.DefaultCompression)
+			defer gz.Abort()
+			if len(tc.data) > 0 {
+				if n, err := gz.Write(tc.data); err != nil || n != len(tc.data) {
+					t.Fatalf("Write = %d, %v; want %d, nil", n, err, len(tc.data))
+				}
+			}
+			if gz.started {
+				t.Fatal("single-chunk input spawned background workers")
+			}
+			if err := gz.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if gz.started {
+				t.Fatal("Close of single-chunk input spawned background workers")
+			}
+			gr, err := gzip.NewReader(&out)
+			if err != nil {
+				t.Fatalf("gzip.NewReader: %v", err)
+			}
+			got, err := io.ReadAll(gr)
+			if err != nil {
+				t.Fatalf("ReadAll: %v", err)
+			}
+			if err := gr.Close(); err != nil {
+				t.Fatalf("gr.Close: %v", err)
+			}
+			if !bytes.Equal(got, tc.data) {
+				t.Fatalf("round-trip mismatch: got %d bytes, want %d", len(got), len(tc.data))
+			}
+		})
+	}
+}
+
+func TestWriteStateArchiveMultiMemberRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "state")
+	gitDir := filepath.Join(dir, "gitdir")
+	if err := os.MkdirAll(filepath.Join(stateDir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(gitDir, "refs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	wantFiles := map[string][]byte{}
+	// Write > 4 MiB across multiple files (compressible and incompressible) so
+	// writeStateArchive produces at least 4 independent 1 MiB gzip members.
+	for i := range 5 {
+		data := make([]byte, 900*1024)
+		if i%2 == 0 {
+			fillPseudoRandom(data, uint64(i+1))
+		} else {
+			pattern := fmt.Appendf(nil, "repeating-block-%d-", i)
+			for off := 0; off < len(data); off += len(pattern) {
+				copy(data[off:], pattern)
+			}
+		}
+		rel := fmt.Sprintf("sub/blob-%02d.bin", i)
+		if err := os.WriteFile(filepath.Join(stateDir, rel), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wantFiles["state/"+rel] = data
+	}
+	if err := os.Symlink("blob-00.bin", filepath.Join(stateDir, "sub", "link")); err != nil {
+		t.Fatal(err)
+	}
+	headContent := []byte("ref: refs/heads/perf-test\n")
+	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), headContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantFiles["gitdir/HEAD"] = headContent
+
+	var archive bytes.Buffer
+	r := state.Record{StateDir: stateDir, GitDir: gitDir}
+	if err := writeStateArchive(t.Context(), &archive, r, nil, io.Discard); err != nil {
+		t.Fatalf("writeStateArchive: %v", err)
+	}
+
+	// Count RFC 1952 gzip members directly with Multistream(false).
+	br := bufio.NewReader(bytes.NewReader(archive.Bytes()))
+	grMembers, err := gzip.NewReader(br)
+	if err != nil {
+		t.Fatalf("gzip.NewReader (members): %v", err)
+	}
+	members := 0
+	for {
+		grMembers.Multistream(false)
+		if _, err := io.Copy(io.Discard, grMembers); err != nil {
+			t.Fatalf("reading gzip member %d: %v", members, err)
+		}
+		members++
+		err = grMembers.Reset(br)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Reset after member %d: %v", members, err)
+		}
+	}
+	_ = grMembers.Close()
+	if members < 4 {
+		t.Fatalf("gzip member count = %d, want >= 4 for >4 MiB archive", members)
+	}
+
+	// Verify standard multistream gzip.NewReader + tar.NewReader round-trips
+	// every entry byte for byte.
+	gr, err := gzip.NewReader(bytes.NewReader(archive.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	defer gr.Close()
+	tr := tar.NewReader(gr)
+	gotFiles := map[string][]byte{}
+	gotLink := ""
+	for {
+		h, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar.Next: %v", err)
+		}
+		switch h.Typeflag {
+		case tar.TypeReg:
+			data, err := io.ReadAll(tr)
+			if err != nil {
+				t.Fatalf("reading %s: %v", h.Name, err)
+			}
+			gotFiles[h.Name] = data
+		case tar.TypeSymlink:
+			if h.Name == "state/sub/link" {
+				gotLink = h.Linkname
+			}
+		}
+	}
+	if gotLink != "blob-00.bin" {
+		t.Fatalf("symlink target = %q, want blob-00.bin", gotLink)
+	}
+	if len(gotFiles) != len(wantFiles) {
+		t.Fatalf("got %d regular files, want %d", len(gotFiles), len(wantFiles))
+	}
+	for name, want := range wantFiles {
+		if !bytes.Equal(gotFiles[name], want) {
+			t.Fatalf("content mismatch for %s (got %d bytes, want %d)", name, len(gotFiles[name]), len(want))
+		}
+	}
+}
+
+type failAfterWriter struct {
+	limit   int64
+	written atomic.Int64
+	err     error
+}
+
+func (w *failAfterWriter) Write(p []byte) (int, error) {
+	if w.written.Add(int64(len(p))) > w.limit {
+		return 0, w.err
+	}
+	return len(p), nil
+}
+
+type cancelOnWriteWriter struct {
+	cancel context.CancelFunc
+}
+
+func (w cancelOnWriteWriter) Write(p []byte) (int, error) {
+	w.cancel()
+	return len(p), nil
+}
+
+type blockingFailWriter struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	err     error
+}
+
+func (w *blockingFailWriter) Write([]byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	<-w.release
+	return 0, w.err
+}
+
+func TestWriteStateArchiveNoGoroutineLeakOnEarlyError(t *testing.T) {
+	// Shared multi-megabyte fixture of incompressible files so compressed
+	// members exceed bufio.Writer's buffer and hit the underlying writer.
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "state")
+	gitDir := filepath.Join(dir, "gitdir")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(gitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	chunk := make([]byte, 1<<20)
+	for i := range 12 {
+		fillPseudoRandom(chunk, uint64(100+i))
+		if err := os.WriteFile(filepath.Join(stateDir, fmt.Sprintf("f-%02d.bin", i)), chunk, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := state.Record{StateDir: stateDir, GitDir: gitDir}
+
+	t.Run("mid_addTree_context_canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		err := writeStateArchive(ctx, cancelOnWriteWriter{cancel: cancel}, r, nil, io.Discard)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("writeStateArchive error = %v, want %v", err, context.Canceled)
+		}
+		assertNoParallelGzipGoroutines(t)
+	})
+
+	t.Run("mid_addTree_unreadable_file", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can open 0000 files")
+		}
+		unreadable := filepath.Join(stateDir, "z-unreadable.bin")
+		if err := os.WriteFile(unreadable, []byte("secret"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(unreadable, 0o600)
+			_ = os.Remove(unreadable)
+		})
+		err := writeStateArchive(t.Context(), io.Discard, r, nil, io.Discard)
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Fatalf("writeStateArchive error = %v, want permission error", err)
+		}
+		assertNoParallelGzipGoroutines(t)
+	})
+
+	t.Run("writer_error_after_4MiB", func(t *testing.T) {
+		boom := errors.New("simulated write failure after 4 MiB")
+		fw := &failAfterWriter{limit: 4 << 20, err: boom}
+		err := writeStateArchive(t.Context(), fw, r, nil, io.Discard)
+		if !errors.Is(err, boom) {
+			t.Fatalf("writeStateArchive error = %v, want %v", err, boom)
+		}
+		assertNoParallelGzipGoroutines(t)
+	})
+
+	t.Run("writer_blocked_then_fails_with_full_queue", func(t *testing.T) {
+		boom := errors.New("blocked writer failed")
+		bw := &blockingFailWriter{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+			err:     boom,
+		}
+		gz := newParallelGzip(bw, gzip.DefaultCompression)
+
+		// Feed chunks from a goroutine until the writer enters bw.Write and
+		// the producer fills the bounded order queue.
+		var writeErr error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer gz.Abort()
+			for range 20 {
+				if _, err := gz.Write(chunk); err != nil {
+					writeErr = err
+					return
+				}
+			}
+			writeErr = gz.Close()
+		}()
+
+		<-bw.entered
+		// Wait until the bounded order queue is full while the writer blocks.
+		for len(gz.order) < cap(gz.order) {
+			runtime.Gosched()
+		}
+		close(bw.release)
+
+		<-done
+		if !errors.Is(writeErr, boom) {
+			t.Fatalf("parallelGzip error = %v, want %v", writeErr, boom)
+		}
+		assertNoParallelGzipGoroutines(t)
+	})
 }
