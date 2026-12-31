@@ -1790,12 +1790,14 @@ func ReadChangesSince(ctx context.Context, cfg model.RepoPaths, since int64) (ch
 	if objects != 3+len(changeLogTriggerNames) {
 		return Changes{}, false, nil
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM overlay_instance`).Scan(&changes.Instance); err != nil {
+	var instance sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT (SELECT id FROM overlay_instance LIMIT 1), COALESCE((SELECT MAX(seq) FROM overlay_changes), 0)`).Scan(&instance, &changes.Seq); err != nil {
 		return Changes{}, false, err
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM overlay_changes`).Scan(&changes.Seq); err != nil {
-		return Changes{}, false, err
+	if !instance.Valid {
+		return Changes{}, false, nil
 	}
+	changes.Instance = instance.String
 	rows, err := tx.QueryContext(ctx, hookChangesQuery, since)
 	if err != nil {
 		return Changes{}, false, err

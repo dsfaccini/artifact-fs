@@ -260,17 +260,45 @@ func TestBuildTreeIndexNonASCIIPaths(t *testing.T) {
 	}
 }
 
-func TestReadNullDelimitedRejectsPartialFinalRecord(t *testing.T) {
+func TestParseTreeListingRejectsPartialFinalRecord(t *testing.T) {
 	t.Parallel()
-	var records []string
-	err := readNullDelimited(t.Context(), strings.NewReader("first\x00partial"), func(record string) {
-		records = append(records, record)
-	})
+	oid := strings.Repeat("a", 40)
+	input := fmt.Sprintf("100644 blob %s\tfirst.txt\x00100644 blob %s\tpartial.txt", oid, oid)
+	_, _, _, _, _, err := parseTreeListing(t.Context(), "repo", strings.NewReader(input))
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("err = %v, want io.ErrUnexpectedEOF", err)
 	}
-	if !slices.Equal(records, []string{"first"}) {
-		t.Fatalf("records = %v, want [first]", records)
+}
+
+func TestParseTreeListingDuplicateBlobsAndImplicitDirs(t *testing.T) {
+	t.Parallel()
+	oid := strings.Repeat("b", 40)
+	input := fmt.Sprintf(
+		"100644 blob %s\ta/b/one.txt\x00100644 blob %s\ta/b/two.txt\x00",
+		oid, oid,
+	)
+	nodes, blobOIDs, blobFirst, blobNext, dirCount, err := parseTreeListing(t.Context(), "repo", strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("parseTreeListing: %v", err)
+	}
+	if !slices.Equal(blobOIDs, []string{oid}) {
+		t.Fatalf("blobOIDs = %v, want [%s]", blobOIDs, oid)
+	}
+	applyBatchCheckLineBytes(nodes, blobFirst, blobNext, []byte(oid+" blob 42"))
+	for _, i := range []int{1, 2} {
+		if nodes[i].SizeState != "known" || nodes[i].SizeBytes != 42 {
+			t.Fatalf("node %d (%s) = %s/%d, want known/42", i, nodes[i].Path, nodes[i].SizeState, nodes[i].SizeBytes)
+		}
+	}
+	nodes = addImplicitDirs("repo", nodes, dirCount)
+	paths := map[string]string{}
+	for _, n := range nodes {
+		paths[n.Path] = n.Type
+	}
+	for _, wantDir := range []string{".", "a", "a/b"} {
+		if paths[wantDir] != "dir" {
+			t.Fatalf("missing implicit dir %q in %v", wantDir, paths)
+		}
 	}
 }
 

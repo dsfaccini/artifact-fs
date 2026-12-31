@@ -1,6 +1,7 @@
 package watcher
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -14,10 +15,25 @@ type Poller struct {
 	mu              sync.Mutex
 	prev            map[string]string
 	firstSeenChange map[string]struct{}
+	headCache       map[string]cachedHead
+	commonDirCache  map[string]string
+	readFile        func(string) ([]byte, error)
+}
+
+type cachedHead struct {
+	raw []byte
+	ref headReference
+	ok  bool
 }
 
 func New() *Poller {
-	return &Poller{prev: map[string]string{}, firstSeenChange: map[string]struct{}{}}
+	return &Poller{
+		prev:            map[string]string{},
+		firstSeenChange: map[string]struct{}{},
+		headCache:       map[string]cachedHead{},
+		commonDirCache:  map[string]string{},
+		readFile:        os.ReadFile,
+	}
 }
 
 // Watch polls gitDir's HEAD and the ref it names on each tick, and calls fn
@@ -51,10 +67,25 @@ func (p *Poller) Rebase(gitDir string) {
 	_ = p.headChanged(filepath.Join(gitDir, "HEAD"))
 }
 
+func (p *Poller) read(path string) ([]byte, error) {
+	if p.readFile != nil {
+		return p.readFile(path)
+	}
+	return os.ReadFile(path)
+}
+
 func (p *Poller) headChanged(headPath string) bool {
-	headChanged := p.changed(headPath)
-	ref, ok := p.headRefPath(headPath)
-	if headChanged {
+	data, err := p.read(headPath)
+	if err != nil {
+		return false
+	}
+	cached, seen := p.headCache[headPath]
+	if seen && bytes.Equal(data, cached.raw) {
+		return cached.ok && p.currentRefChanged(cached.ref)
+	}
+	ref, ok := p.parseHeadRef(headPath, data)
+	p.headCache[headPath] = cachedHead{raw: data, ref: ref, ok: ok}
+	if seen {
 		if ok {
 			_ = p.currentRefChanged(ref)
 		}
@@ -66,25 +97,30 @@ func (p *Poller) headChanged(headPath string) bool {
 type headReference struct {
 	path       string
 	name       string
+	nameBytes  []byte
 	packedPath string
 }
 
 func (p *Poller) currentRefChanged(ref headReference) bool {
-	data, err := os.ReadFile(ref.path)
-	value := strings.TrimSpace(string(data))
+	data, err := p.read(ref.path)
+	var valueBytes []byte
 	found := err == nil
-	if err != nil && !os.IsNotExist(err) {
+	if found {
+		valueBytes = bytes.TrimSpace(data)
+	} else if !os.IsNotExist(err) {
 		return false
-	}
-	if !found {
-		packed, err := os.ReadFile(ref.packedPath)
+	} else {
+		packed, err := p.read(ref.packedPath)
 		if err != nil && !os.IsNotExist(err) {
 			return false
 		}
-		for line := range strings.SplitSeq(string(packed), "\n") {
-			fields := strings.Fields(line)
+		for line := range bytes.SplitSeq(packed, []byte{'\n'}) {
+			if !bytes.Contains(line, ref.nameBytes) {
+				continue
+			}
+			fields := strings.Fields(string(line))
 			if len(fields) == 2 && fields[1] == ref.name {
-				value, found = fields[0], true
+				valueBytes, found = []byte(fields[0]), true
 				break
 			}
 		}
@@ -96,17 +132,17 @@ func (p *Poller) currentRefChanged(ref headReference) bool {
 		return hadValue
 	}
 	previous, seen := p.prev[ref.path]
-	p.prev[ref.path] = value
+	if seen && string(valueBytes) == previous {
+		delete(p.firstSeenChange, ref.path)
+		return false
+	}
+	p.prev[ref.path] = string(valueBytes)
 	_, changeOnFirstSeen := p.firstSeenChange[ref.path]
 	delete(p.firstSeenChange, ref.path)
-	return (seen && previous != value) || (!seen && changeOnFirstSeen)
+	return seen || changeOnFirstSeen
 }
 
-func (p *Poller) headRefPath(headPath string) (headReference, bool) {
-	data, err := os.ReadFile(headPath)
-	if err != nil {
-		return headReference{}, false
-	}
+func (p *Poller) parseHeadRef(headPath string, data []byte) (headReference, bool) {
 	line := strings.TrimSpace(string(data))
 	ref, ok := strings.CutPrefix(line, "ref: ")
 	if !ok {
@@ -120,33 +156,32 @@ func (p *Poller) headRefPath(headPath string) (headReference, bool) {
 	// Git keeps these namespaces private; ordinary branch refs and packed-refs
 	// live in the common directory of a linked worktree.
 	if !strings.HasPrefix(ref, "refs/bisect/") && !strings.HasPrefix(ref, "refs/worktree/") && !strings.HasPrefix(ref, "refs/rewritten/") {
-		if common, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
-			commonDir := strings.TrimSpace(string(common))
-			if filepath.IsAbs(commonDir) {
-				gitDir = commonDir
-			} else {
-				gitDir = filepath.Join(gitDir, commonDir)
-			}
-		}
+		gitDir = p.resolveCommonDir(gitDir)
 	}
-	return headReference{path: filepath.Join(gitDir, filepath.FromSlash(ref)), name: ref, packedPath: filepath.Join(gitDir, "packed-refs")}, true
+	return headReference{
+		path:       filepath.Join(gitDir, filepath.FromSlash(ref)),
+		name:       ref,
+		nameBytes:  []byte(ref),
+		packedPath: filepath.Join(gitDir, "packed-refs"),
+	}, true
 }
 
-func (p *Poller) changed(path string) bool {
-	data, err := os.ReadFile(path)
+func (p *Poller) resolveCommonDir(gitDir string) string {
+	if cached, ok := p.commonDirCache[gitDir]; ok {
+		return cached
+	}
+	common, err := p.read(filepath.Join(gitDir, "commondir"))
 	if err != nil {
-		return false
-	}
-	value := string(data)
-	prev, ok := p.prev[path]
-	p.prev[path] = value
-	if !ok {
-		if _, changeOnFirstSeen := p.firstSeenChange[path]; changeOnFirstSeen {
-			delete(p.firstSeenChange, path)
-			return true
+		if os.IsNotExist(err) {
+			p.commonDirCache[gitDir] = gitDir
 		}
-		return false
+		return gitDir
 	}
-	delete(p.firstSeenChange, path)
-	return value != prev
+	commonDir := strings.TrimSpace(string(common))
+	resolved := commonDir
+	if !filepath.IsAbs(commonDir) {
+		resolved = filepath.Join(gitDir, commonDir)
+	}
+	p.commonDirCache[gitDir] = resolved
+	return resolved
 }

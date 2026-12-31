@@ -2,6 +2,7 @@ package slimtree
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -298,24 +299,34 @@ func entryNames(entries []fs.DirEntry) string {
 	return strings.Join(names, ", ")
 }
 
+const (
+	archiveWriteBufSize = 256 * 1024
+	archiveCopyBufSize  = 64 * 1024
+)
+
 // writeStateArchive writes to w a gzipped tar of r's state root, below
 // state/, and of its git dir, below gitdir/. It leaves out the overlay file
 // of each path with a component that one of excludes matches, and each file
 // that is not a regular file, a directory or a symlink, such as the
 // daemon's control socket.
 func writeStateArchive(ctx context.Context, w io.Writer, r state.Record, excludes []string, stderr io.Writer) error {
-	gz := gzip.NewWriter(w)
+	bw := bufio.NewWriterSize(w, archiveWriteBufSize)
+	gz := gzip.NewWriter(bw)
 	tw := tar.NewWriter(gz)
-	if err := addTree(ctx, tw, r.StateDir, "state", excludedOverlayFiles(ctx, r.StateDir, excludes, stderr)); err != nil {
+	buf := make([]byte, archiveCopyBufSize)
+	if err := addTree(ctx, tw, r.StateDir, "state", excludedOverlayFiles(ctx, r.StateDir, excludes, stderr), buf); err != nil {
 		return err
 	}
-	if err := addTree(ctx, tw, r.GitDir, "gitdir", nil); err != nil {
+	if err := addTree(ctx, tw, r.GitDir, "gitdir", nil, buf); err != nil {
 		return err
 	}
 	if err := tw.Close(); err != nil {
 		return err
 	}
-	return gz.Close()
+	if err := gz.Close(); err != nil {
+		return err
+	}
+	return bw.Flush()
 }
 
 // excludedOverlayFiles returns, relative to stateDir, the overlay file of
@@ -364,7 +375,7 @@ func matchesComponent(p string, patterns []string) bool {
 // addTree writes the tree at root to tw below prefix, without the paths
 // relative to root that skip holds, and without each file that is not a
 // regular file, a directory or a symlink. A root that is gone adds nothing.
-func addTree(ctx context.Context, tw *tar.Writer, root, prefix string, skip map[string]bool) error {
+func addTree(ctx context.Context, tw *tar.Writer, root, prefix string, skip map[string]bool, buf []byte) error {
 	return filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if p == root && errors.Is(err, fs.ErrNotExist) {
 			return filepath.SkipAll
@@ -412,7 +423,7 @@ func addTree(ctx context.Context, tw *tar.Writer, root, prefix string, skip map[
 			return err
 		}
 		defer f.Close()
-		_, err = io.Copy(tw, f)
+		_, err = io.CopyBuffer(tw, readerOnly{f}, buf)
 		return err
 	})
 }

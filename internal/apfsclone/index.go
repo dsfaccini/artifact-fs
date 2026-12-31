@@ -41,6 +41,13 @@ func recordStats(ctx context.Context, worktree string, sizes map[string]int64, b
 	if !ok {
 		return fmt.Errorf("git rev-parse printed %q", out)
 	}
+	return recordStatsAt(worktree, indexPath, format, sizes, before)
+}
+
+func recordStatsAt(worktree, indexPath, format string, sizes map[string]int64, before time.Time) error {
+	if len(sizes) == 0 {
+		return nil
+	}
 	var newHash func() hash.Hash
 	switch format {
 	case "sha1":
@@ -77,18 +84,11 @@ func recordStats(ctx context.Context, worktree string, sizes map[string]int64, b
 	if err != nil {
 		return err
 	}
-	patched, err := patchIndexStats(data, newHash, func(name string) (*unix.Stat_t, error) {
-		size, ok := sizes[name]
-		if !ok {
-			return nil, nil
-		}
+	beforeSec := before.Unix()
+	patched, err := patchIndexStats(data, newHash, sizes, func(name string, size int64, st *unix.Stat_t) bool {
 		// Refresh handles a file that is gone or no longer regular.
-		var st unix.Stat_t
-		if unix.Lstat(filepath.Join(worktree, filepath.FromSlash(name)), &st) != nil ||
-			st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size != size || st.Mtim.Sec >= before.Unix() {
-			return nil, nil
-		}
-		return &st, nil
+		return unix.Lstat(filepath.Join(worktree, filepath.FromSlash(name)), st) == nil &&
+			st.Mode&unix.S_IFMT == unix.S_IFREG && st.Size == size && st.Mtim.Sec < beforeSec
 	})
 	if err != nil || !patched {
 		return err
@@ -119,13 +119,14 @@ const (
 )
 
 // patchIndexStats sets, in data, an index file, the stat fields of each entry
-// that stat returns a stat for, and then the trailing checksum, unless it is
-// zero, as index.skipHash writes it. It keeps each entry's mode and every
-// other byte. It parses the entries as Git's create_from_disk does. It returns
-// false and leaves data unchanged for a version other than 2, 3 or 4, for an
-// extension whose signature does not start with an uppercase letter, which
-// Git must understand to read the index, and when it patches no entry.
-func patchIndexStats(data []byte, newHash func() hash.Hash, stat func(name string) (*unix.Stat_t, error)) (bool, error) {
+// in sizes for which stat fills st and returns true, and then the trailing
+// checksum, unless it is zero, as index.skipHash writes it. It keeps each
+// entry's mode and every other byte. It parses the entries as Git's
+// create_from_disk does. It returns false and leaves data unchanged for a
+// version other than 2, 3 or 4, for an extension whose signature does not
+// start with an uppercase letter, which Git must understand to read the index,
+// and when it patches no entry.
+func patchIndexStats(data []byte, newHash func() hash.Hash, sizes map[string]int64, stat func(name string, size int64, st *unix.Stat_t) bool) (bool, error) {
 	hashSize := newHash().Size()
 	malformed := errors.New("the index is malformed")
 	if len(data) < 12+hashSize || string(data[:4]) != "DIRC" {
@@ -137,11 +138,16 @@ func patchIndexStats(data []byte, newHash func() hash.Hash, stat func(name strin
 		return false, nil
 	}
 	end := len(data) - hashSize
-	var patches []int
-	var stats []*unix.Stat_t
+	type target struct {
+		offset int
+		name   string
+		size   int64
+	}
+	entryCount := be.Uint32(data[8:])
+	targets := make([]target, 0, int(min(uint64(len(sizes)), uint64(entryCount))))
 	offset := 12
 	var name []byte
-	for range be.Uint32(data[8:]) {
+	for range entryCount {
 		start := offset
 		nameAt := start + entryStatSize + hashSize + 2
 		if nameAt > end {
@@ -182,13 +188,8 @@ func patchIndexStats(data []byte, newHash func() hash.Hash, stat func(name strin
 				return false, malformed
 			}
 		}
-		st, err := stat(string(name))
-		if err != nil {
-			return false, err
-		}
-		if st != nil {
-			patches = append(patches, start)
-			stats = append(stats, st)
+		if size, ok := sizes[string(name)]; ok {
+			targets = append(targets, target{offset: start, name: string(name), size: size})
 		}
 	}
 	for offset+8 <= end {
@@ -201,11 +202,23 @@ func patchIndexStats(data []byte, newHash func() hash.Hash, stat func(name strin
 		}
 		offset += 8 + int(size)
 	}
-	if len(patches) == 0 {
+	if len(targets) == 0 {
 		return false, nil
 	}
-	for i, start := range patches {
-		putStat(data[start:], stats[i])
+	stats := make([]unix.Stat_t, len(targets))
+	matched := make([]bool, len(targets))
+	parallelFor(len(targets), func(i int) {
+		matched[i] = stat(targets[i].name, targets[i].size, &stats[i])
+	})
+	patched := false
+	for i, t := range targets {
+		if matched[i] {
+			putStat(data[t.offset:], &stats[i])
+			patched = true
+		}
+	}
+	if !patched {
+		return false, nil
 	}
 	if trailer := data[end:]; !bytes.Equal(trailer, make([]byte, hashSize)) {
 		h := newHash()

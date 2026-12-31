@@ -2,14 +2,25 @@
 package execfile
 
 import (
+	"io"
 	"io/fs"
 	"os"
 	"syscall"
 )
 
+const copyBufSize = 64 * 1024
+
 // testHookWhileOpen, when set, runs in open once the file is open for
 // writing.
 var testHookWhileOpen func()
+
+// testHookCloneFile, when set, runs in place of cloneFile in CopyFile.
+var testHookCloneFile func(src, dst string) error
+
+type (
+	readerOnly struct{ io.Reader }
+	writerOnly struct{ io.Writer }
+)
 
 // Write writes data to the file at path as os.WriteFile does, while no fork
 // can start. A child forked while the file is open for writing holds the write
@@ -27,6 +38,45 @@ func Write(path string, data []byte, perm fs.FileMode) error {
 	_, err = f.Write(data)
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
+	}
+	return err
+}
+
+// CopyFile copies src to dst with permissions perm without exposing an open
+// writable descriptor to a forked child (golang/go#22315). On Darwin APFS it
+// clones the file in the kernel via clonefile(2) without opening a writable
+// descriptor; otherwise it streams src to dst while holding syscall.ForkLock
+// for reading.
+func CopyFile(dst, src string, perm fs.FileMode) error {
+	clone := cloneFile
+	if testHookCloneFile != nil {
+		clone = testHookCloneFile
+	}
+	if err := clone(src, dst); err == nil {
+		if err := os.Chmod(dst, perm); err != nil {
+			_ = os.Remove(dst)
+			return err
+		}
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	buf := make([]byte, copyBufSize)
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	out, err := open(dst, perm)
+	if err != nil {
+		return err
+	}
+	_, err = io.CopyBuffer(writerOnly{out}, readerOnly{in}, buf)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(dst)
 	}
 	return err
 }

@@ -59,8 +59,11 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -94,6 +97,7 @@ type Options struct {
 	// --track, which Add passes before Path.
 	AddArgs []string
 	// Clone clones one file. nil uses clonefile(2), which only macOS has.
+	// Add may invoke Clone concurrently from multiple goroutines.
 	Clone Clonefile
 	// Stdout and Stderr receive the output of git worktree add.
 	Stdout, Stderr io.Writer
@@ -172,41 +176,107 @@ func Add(ctx context.Context, o Options) (Result, error) {
 	if o.now != nil {
 		checked = o.now()
 	}
-	baseCommit, err := resolveCommit(ctx, base, "HEAD")
-	if err != nil {
-		return Result{}, refuse(err)
+	var (
+		commonDir     string
+		baseCommit    string
+		baseCommitErr error
+		commit        string
+		commitErr     error
+	)
+	var resolveWG sync.WaitGroup
+	resolveWG.Go(func() {
+		out, err := git(ctx, base, nil, "rev-parse", "--path-format=absolute", "--git-common-dir", "--verify", "HEAD^{commit}")
+		if err != nil {
+			baseCommitErr = err
+			return
+		}
+		trimmed := strings.TrimSpace(string(out))
+		lastNL := strings.LastIndexByte(trimmed, '\n')
+		if lastNL < 0 {
+			baseCommitErr = fmt.Errorf("git rev-parse printed %q", out)
+			return
+		}
+		commonDir, baseCommit = trimmed[:lastNL], trimmed[lastNL+1:]
+	})
+	resolveWG.Go(func() {
+		out, err := git(ctx, base, nil, "rev-parse", "--verify", "--quiet", o.Commit+"^{commit}")
+		if err != nil {
+			commitErr = fmt.Errorf("%s names no commit", o.Commit)
+			return
+		}
+		commit = strings.TrimSpace(string(out))
+	})
+	resolveWG.Wait()
+	if baseCommitErr != nil {
+		return Result{}, refuse(baseCommitErr)
 	}
-	baseHead, err := treeEntries(ctx, base, baseCommit)
-	if err != nil {
-		return Result{}, refuse(err)
+	if commitErr != nil {
+		return Result{}, refuse(commitErr)
 	}
-	dirty, err := dirtyPaths(ctx, base)
-	if err != nil {
-		return Result{}, refuse(err)
+
+	subCtx, subCancel := context.WithCancel(ctx)
+	defer subCancel()
+	var (
+		failOnce     sync.Once
+		preflightErr error
+		baseHead     tree
+		dirty        map[string]bool
+		untrusted    map[string]bool
+		commitTree   tree
+	)
+	fail := func(err error) {
+		failOnce.Do(func() {
+			preflightErr = err
+			subCancel()
+		})
 	}
-	untrusted, err := untrustedPaths(ctx, base)
-	if err != nil {
-		return Result{}, refuse(err)
+	var checkWG sync.WaitGroup
+	checkWG.Go(func() {
+		var err error
+		if baseHead, err = treeEntries(subCtx, base, baseCommit); err != nil {
+			fail(err)
+		}
+	})
+	checkWG.Go(func() {
+		var err error
+		if dirty, err = dirtyPaths(subCtx, base); err != nil {
+			fail(err)
+		}
+	})
+	checkWG.Go(func() {
+		var err error
+		if untrusted, err = untrustedPaths(subCtx, base); err != nil {
+			fail(err)
+		}
+	})
+	checkWG.Go(func() {
+		if err := refuseConvertingAttributes(subCtx, base, commit); err != nil {
+			fail(err)
+		}
+	})
+	checkWG.Go(func() {
+		if err := refuseConvertingConfig(subCtx, base); err != nil {
+			fail(err)
+		}
+	})
+	if commit != baseCommit {
+		checkWG.Go(func() {
+			var err error
+			if commitTree, err = treeEntries(subCtx, base, commit); err != nil {
+				fail(err)
+			}
+		})
 	}
-	out, err := git(ctx, base, nil, "rev-parse", "--verify", "--quiet", o.Commit+"^{commit}")
-	if err != nil {
-		return Result{}, refuse(fmt.Errorf("%s names no commit", o.Commit))
+	checkWG.Wait()
+	if preflightErr != nil {
+		return Result{}, refuse(preflightErr)
 	}
-	commit := strings.TrimSpace(string(out))
-	if err := refuseConvertingAttributes(ctx, base, commit); err != nil {
-		return Result{}, refuse(err)
-	}
-	if err := refuseConvertingConfig(ctx, base); err != nil {
-		return Result{}, refuse(err)
+	if commit == baseCommit {
+		commitTree = baseHead
 	}
 	if err := preflight(clone, base, dest, baseHead); err != nil {
 		return Result{}, refuse(err)
 	}
-	out, err = git(ctx, base, nil, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err != nil {
-		return Result{}, refuse(err)
-	}
-	commonDir := strings.TrimSpace(string(out))
 
 	if o.beforeRegister != nil {
 		o.beforeRegister()
@@ -220,7 +290,7 @@ func Add(ctx context.Context, o Options) (Result, error) {
 	// head is the commit in the new worktree's index. Add checks, fills and
 	// reports it, never HEAD again, so another process that moves the new
 	// branch cannot pair one commit's checks with another commit's index.
-	head, err := register(ctx, o, base, dest, filepath.Join(commonDir, RegistrationLock))
+	reg, err := register(ctx, o, base, dest, filepath.Join(commonDir, RegistrationLock))
 	if err != nil {
 		return Result{}, err
 	}
@@ -228,16 +298,23 @@ func Add(ctx context.Context, o Options) (Result, error) {
 		o.afterRegister()
 	}
 	// A fetch can move o.Commit after the check.
-	if head != commit {
-		if err := refuseConvertingAttributes(ctx, dest, head); err != nil {
+	if reg.head != commit {
+		if err := refuseConvertingAttributes(ctx, dest, reg.head); err != nil {
 			return Result{}, &IncompleteError{dest, err}
 		}
 	}
-	result, err := populate(ctx, clone, base, dest, head, baseState{baseHead, dirty, untrusted, checked, moved == baseCommit}, o.afterRewrite)
+	var knownTarget *tree
+	switch reg.head {
+	case baseCommit:
+		knownTarget = &baseHead
+	case commit:
+		knownTarget = &commitTree
+	}
+	result, err := populate(ctx, clone, base, dest, reg, knownTarget, baseState{baseHead, dirty, untrusted, checked, moved == baseCommit}, o.afterRewrite)
 	if err != nil {
 		return Result{}, &IncompleteError{dest, err}
 	}
-	result.Head = head
+	result.Head = reg.head
 	return result, nil
 }
 
@@ -278,17 +355,26 @@ func Register(ctx context.Context, o Options) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return register(ctx, o, base, dest, filepath.Join(strings.TrimSpace(string(out)), RegistrationLock))
+	reg, err := register(ctx, o, base, dest, filepath.Join(strings.TrimSpace(string(out)), RegistrationLock))
+	return reg.head, err
+}
+
+// registered holds what register reads from the new worktree right after git
+// worktree add --no-checkout.
+type registered struct {
+	head         string
+	indexPath    string
+	objectFormat string
 }
 
 // register runs git worktree add --no-checkout, resolves the new worktree's
 // HEAD and reads that commit into its index, holding the flock on lockPath.
-// It returns the commit. A failure after git worktree add returns an
-// IncompleteError.
-func register(ctx context.Context, o Options, base, dest, lockPath string) (string, error) {
+// It returns the commit and index metadata. A failure after git worktree add
+// returns an IncompleteError.
+func register(ctx context.Context, o Options, base, dest, lockPath string) (registered, error) {
 	unlock, err := lockFile(ctx, lockPath)
 	if err != nil {
-		return "", fmt.Errorf("apfsclone cannot clone %s into %s: %w", base, dest, err)
+		return registered{}, fmt.Errorf("apfsclone cannot clone %s into %s: %w", base, dest, err)
 	}
 	defer unlock()
 	args := append([]string{"-C", base, "worktree", "add", "--no-checkout"}, o.AddArgs...)
@@ -299,21 +385,29 @@ func register(ctx context.Context, o Options, base, dest, lockPath string) (stri
 		return gitstore.RunWithFiles(add, "", nil, nil)
 	})
 	if err != nil {
-		return "", fmt.Errorf("git worktree add %s: %w", dest, err)
+		return registered{}, fmt.Errorf("git worktree add %s: %w", dest, err)
 	}
-	out, err := git(ctx, dest, nil, "rev-parse", "--verify", "HEAD^{commit}")
+	out, err := git(ctx, dest, nil, "rev-parse", "--path-format=absolute", "--show-object-format", "--git-path", "index", "--verify", "HEAD^{commit}")
 	if err != nil {
-		return "", &IncompleteError{dest, err}
+		return registered{}, &IncompleteError{dest, err}
 	}
-	head := strings.TrimSpace(string(out))
+	format, rest, ok := strings.Cut(strings.TrimSpace(string(out)), "\n")
+	if !ok {
+		return registered{}, &IncompleteError{dest, fmt.Errorf("git rev-parse printed %q", out)}
+	}
+	lastNL := strings.LastIndexByte(rest, '\n')
+	if lastNL < 0 {
+		return registered{}, &IncompleteError{dest, fmt.Errorf("git rev-parse printed %q", out)}
+	}
+	indexPath, head := rest[:lastNL], rest[lastNL+1:]
 	err = gitWrite(ctx, func(ctx context.Context) error {
 		_, err := git(ctx, dest, nil, "read-tree", head)
 		return err
 	})
 	if err != nil {
-		return "", &IncompleteError{dest, err}
+		return registered{}, &IncompleteError{dest, err}
 	}
-	return head, nil
+	return registered{head: head, indexPath: indexPath, objectFormat: format}, nil
 }
 
 // writeGrace is how long a git that gitWrite runs keeps running once its
@@ -430,14 +524,21 @@ func preflight(clone Clonefile, base, dest string, baseHead tree) error {
 	return fmt.Errorf("cloning %s into %s failed: %w", source, parent, err)
 }
 
-// populate writes dest's files from head, the commit in its index, cloning
-// from base the paths that b shows to match. It records the stat data of each
+// populate writes dest's files from reg.head, the commit in its index,
+// cloning from base the paths that b shows to match. knownTarget, when not
+// nil, is the already-read tree of reg.head. It records the stat data of each
 // clone it trusts, and rewrites from Git each clone that does not match its
 // entry. afterRewrite, when not nil, runs after that rewrite.
-func populate(ctx context.Context, clone Clonefile, base, dest, head string, b baseState, afterRewrite func([]string)) (Result, error) {
-	target, err := treeEntries(ctx, dest, head)
-	if err != nil {
-		return Result{}, err
+func populate(ctx context.Context, clone Clonefile, base, dest string, reg registered, knownTarget *tree, b baseState, afterRewrite func([]string)) (Result, error) {
+	var target tree
+	if knownTarget != nil {
+		target = *knownTarget
+	} else {
+		var err error
+		target, err = treeEntries(ctx, dest, reg.head)
+		if err != nil {
+			return Result{}, err
+		}
 	}
 	var attributes, toClone, write []string
 	for _, p := range target.paths {
@@ -452,12 +553,40 @@ func populate(ctx context.Context, clone Clonefile, base, dest, head string, b b
 			write = append(write, p)
 		}
 	}
+
+	var (
+		sizesCancel context.CancelFunc
+		sizesDone   chan struct{}
+		rawSizes    map[string]int64
+		sizesErr    error
+	)
+	if b.steady && len(toClone) > 0 {
+		candidateOIDs := make(map[string]string, len(toClone))
+		for _, p := range toClone {
+			if !b.untrusted[p] {
+				candidateOIDs[p] = target.entries[p].oid
+			}
+		}
+		if len(candidateOIDs) > 0 {
+			var sizesCtx context.Context
+			sizesCtx, sizesCancel = context.WithCancel(ctx)
+			sizesDone = make(chan struct{})
+			defer func() {
+				sizesCancel()
+				<-sizesDone
+			}()
+			go func() {
+				defer close(sizesDone)
+				rawSizes, sizesErr = blobSizes(sizesCtx, dest, candidateOIDs)
+			}()
+		}
+	}
+
 	if err := checkoutIndex(ctx, dest, attributes); err != nil {
 		return Result{}, err
 	}
 
 	made := map[string]bool{}
-	var cloned []string
 	for _, p := range toClone {
 		if parent := path.Dir(p); parent != "." && !made[parent] {
 			if err := os.MkdirAll(filepath.Join(dest, filepath.FromSlash(parent)), 0o777); err != nil {
@@ -465,7 +594,16 @@ func populate(ctx context.Context, clone Clonefile, base, dest, head string, b b
 			}
 			made[parent] = true
 		}
-		if clone(filepath.Join(base, filepath.FromSlash(p)), filepath.Join(dest, filepath.FromSlash(p))) == nil {
+	}
+	cloneOK := make([]bool, len(toClone))
+	parallelFor(len(toClone), func(i int) {
+		p := toClone[i]
+		rel := filepath.FromSlash(p)
+		cloneOK[i] = clone(filepath.Join(base, rel), filepath.Join(dest, rel)) == nil
+	})
+	cloned := make([]string, 0, len(toClone))
+	for i, p := range toClone {
+		if cloneOK[i] {
 			cloned = append(cloned, p)
 		} else {
 			write = append(write, p)
@@ -485,17 +623,23 @@ func populate(ctx context.Context, clone Clonefile, base, dest, head string, b b
 	for _, p := range misshapen {
 		rewritten[p] = true
 	}
-	trusted := map[string]string{}
-	for _, p := range cloned {
-		if b.steady && !rewritten[p] && !b.untrusted[p] {
-			trusted[p] = target.entries[p].oid
+	if sizesDone != nil {
+		<-sizesDone
+		if sizesErr != nil {
+			return Result{}, sizesErr
 		}
 	}
-	sizes, err := blobSizes(ctx, dest, trusted)
-	if err != nil {
-		return Result{}, err
+	sizes := map[string]int64{}
+	if len(rawSizes) > 0 {
+		for _, p := range cloned {
+			if !rewritten[p] {
+				if size, ok := rawSizes[p]; ok {
+					sizes[p] = size
+				}
+			}
+		}
 	}
-	if err := recordStats(ctx, dest, sizes, b.checked); err != nil {
+	if err := recordStatsAt(dest, reg.indexPath, reg.objectFormat, sizes, b.checked); err != nil {
 		return Result{}, err
 	}
 
@@ -510,16 +654,18 @@ func populate(ctx context.Context, clone Clonefile, base, dest, head string, b b
 	if err != nil {
 		return Result{}, err
 	}
-	if err := checkoutIndex(ctx, dest, mismatched); err != nil {
-		return Result{}, err
-	}
-	if afterRewrite != nil {
-		afterRewrite(mismatched)
-	}
-	if still, err := diffFiles(ctx, dest); err != nil {
-		return Result{}, err
-	} else if len(still) > 0 {
-		return Result{}, errors.New("tracked files still differ from the index after rewriting them from Git")
+	if len(mismatched) > 0 || afterRewrite != nil {
+		if err := checkoutIndex(ctx, dest, mismatched); err != nil {
+			return Result{}, err
+		}
+		if afterRewrite != nil {
+			afterRewrite(mismatched)
+		}
+		if still, err := diffFiles(ctx, dest); err != nil {
+			return Result{}, err
+		} else if len(still) > 0 {
+			return Result{}, errors.New("tracked files still differ from the index after rewriting them from Git")
+		}
 	}
 	for _, p := range mismatched {
 		rewritten[p] = true
@@ -536,17 +682,73 @@ func populate(ctx context.Context, clone Clonefile, base, dest, head string, b b
 // misshapenClones returns those of paths, clones in dest, that are not regular
 // files with their entry's executable bit.
 func misshapenClones(dest string, target tree, paths []string) ([]string, error) {
-	var misshapen []string
-	for _, p := range paths {
-		fi, err := os.Lstat(filepath.Join(dest, filepath.FromSlash(p)))
-		if err != nil {
-			return nil, err
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	bad := make([]bool, len(paths))
+	var (
+		failed   atomic.Bool
+		errMu    sync.Mutex
+		firstErr error
+		errIdx   = len(paths)
+	)
+	parallelFor(len(paths), func(i int) {
+		if failed.Load() {
+			return
 		}
-		if !fi.Mode().IsRegular() || (fi.Mode().Perm()&0o100 != 0) != (target.entries[p].mode == "100755") {
-			misshapen = append(misshapen, p)
+		p := paths[i]
+		full := filepath.Join(dest, filepath.FromSlash(p))
+		var st unix.Stat_t
+		if err := unix.Lstat(full, &st); err != nil {
+			failed.Store(true)
+			errMu.Lock()
+			if i < errIdx {
+				errIdx = i
+				firstErr = &os.PathError{Op: "lstat", Path: full, Err: err}
+			}
+			errMu.Unlock()
+			return
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || (st.Mode&0o100 != 0) != (target.entries[p].mode == "100755") {
+			bad[i] = true
+		}
+	})
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	var misshapen []string
+	for i, isBad := range bad {
+		if isBad {
+			misshapen = append(misshapen, paths[i])
 		}
 	}
 	return misshapen, nil
+}
+
+// parallelFor runs fn(i) for i in [0, n) across at most min(GOMAXPROCS, 8)
+// goroutines.
+func parallelFor(n int, fn func(i int)) {
+	workers := min(runtime.GOMAXPROCS(0), 8, n)
+	if workers <= 1 {
+		for i := range n {
+			fn(i)
+		}
+		return
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				fn(i)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 // convertingAttributes are the attributes that can make a checkout write
@@ -602,42 +804,87 @@ func converting(report []byte) iter.Seq2[string, string] {
 // checkout in a new worktree of repo convert files that
 // refuseConvertingAttributes does not show.
 func refuseConvertingConfig(ctx context.Context, repo string) error {
-	autocrlf, err := config(ctx, repo, "--type=bool-or-str", "--get", "core.autocrlf")
+	out, err := configRaw(ctx, repo, "--null", "--get-regexp", `^(core\.autocrlf|attr\.tree)$|^includeif\.`)
 	if err != nil {
 		return err
 	}
-	if autocrlf == "true" || strings.EqualFold(autocrlf, "input") {
-		return fmt.Errorf("the config sets core.autocrlf=%s, which converts line endings", autocrlf)
+	var (
+		hasAutocrlf    bool
+		autocrlfHasVal bool
+		autocrlfVal    string
+		attrTree       string
+		firstInclude   string
+	)
+	for record := range bytes.SplitSeq(out, []byte{0}) {
+		if len(record) == 0 {
+			continue
+		}
+		key, val, hasVal := strings.Cut(string(record), "\n")
+		switch {
+		case key == "core.autocrlf":
+			hasAutocrlf = true
+			autocrlfHasVal = hasVal
+			autocrlfVal = val
+		case key == "attr.tree":
+			attrTree = strings.TrimSpace(val)
+		case strings.HasPrefix(key, "includeif.") && firstInclude == "":
+			firstInclude = key
+		}
+	}
+	if hasAutocrlf {
+		var autocrlf string
+		if !autocrlfHasVal {
+			autocrlf = "true"
+		} else {
+			switch strings.ToLower(autocrlfVal) {
+			case "true", "yes", "on":
+				autocrlf = "true"
+			case "false", "no", "off", "", "0":
+				autocrlf = "false"
+			case "input":
+				autocrlf = autocrlfVal
+			default:
+				autocrlf, err = config(ctx, repo, "--type=bool-or-str", "--get", "core.autocrlf")
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if autocrlf == "true" || strings.EqualFold(autocrlf, "input") {
+			return fmt.Errorf("the config sets core.autocrlf=%s, which converts line endings", autocrlf)
+		}
 	}
 	if source := os.Getenv("GIT_ATTR_SOURCE"); source != "" {
 		return fmt.Errorf("the environment sets GIT_ATTR_SOURCE=%s, which replaces the attributes a checkout reads", source)
 	}
-	tree, err := config(ctx, repo, "--get", "attr.tree")
-	if err != nil {
-		return err
-	}
-	if tree != "" {
-		return fmt.Errorf("the config sets attr.tree=%s, which replaces the attributes a checkout reads", tree)
-	}
-	includes, err := config(ctx, repo, "--name-only", "--get-regexp", `^includeif\.`)
-	if err != nil {
-		return err
+	if attrTree != "" {
+		return fmt.Errorf("the config sets attr.tree=%s, which replaces the attributes a checkout reads", attrTree)
 	}
 	// A hasconfig:remote.*.url condition can name a URL with credentials.
-	if include, _, _ := strings.Cut(includes, "\n"); include != "" {
-		return fmt.Errorf("the config sets %s, a conditional include that can configure the new worktree unlike %s", auth.RedactString(include), repo)
+	if firstInclude != "" {
+		return fmt.Errorf("the config sets %s, a conditional include that can configure the new worktree unlike %s", auth.RedactString(firstInclude), repo)
 	}
 	return nil
+}
+
+// configRaw returns what git config with args prints in repo, or nil when no
+// key matches.
+func configRaw(ctx context.Context, repo string, args ...string) ([]byte, error) {
+	out, err := git(ctx, repo, nil, append([]string{"config"}, args...)...)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // config returns what git config with args prints in repo, trimmed, or ""
 // when no key matches.
 func config(ctx context.Context, repo string, args ...string) (string, error) {
-	out, err := git(ctx, repo, nil, append([]string{"config"}, args...)...)
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 1 {
-		return "", nil
-	}
+	out, err := configRaw(ctx, repo, args...)
 	if err != nil {
 		return "", err
 	}
@@ -733,8 +980,13 @@ func blobSizes(ctx context.Context, repo string, oids map[string]string) (map[st
 	if len(oids) == 0 {
 		return sizes, nil
 	}
-	var stdin []byte
+	seen := make(map[string]struct{}, len(oids))
+	stdin := make([]byte, 0, len(oids)*41)
 	for _, oid := range oids {
+		if _, ok := seen[oid]; ok {
+			continue
+		}
+		seen[oid] = struct{}{}
 		stdin = append(append(stdin, oid...), '\n')
 	}
 	out, err := gitWithEnv(ctx, repo, []string{"GIT_NO_LAZY_FETCH=1"}, stdin, "cat-file", "--batch-check", "--buffer")

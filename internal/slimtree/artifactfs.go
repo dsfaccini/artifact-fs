@@ -465,6 +465,25 @@ func daemonEnv(environ []string, stateDir, goos string) []string {
 	return env
 }
 
+const runtimeBufSize = 64 * 1024
+
+type readerOnly struct{ io.Reader }
+
+func hashFile(path string, buf []byte) (sum [sha256.Size]byte, size int64, err error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return sum, 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	size, err = io.CopyBuffer(h, readerOnly{f}, buf)
+	if err != nil {
+		return sum, 0, err
+	}
+	h.Sum(sum[:0])
+	return sum, size, nil
+}
+
 // runtimeCopy returns the copy of the running binary that daemons run,
 // <home>/runtimes/<SHA-256>/slimtree, and writes it when it is missing or
 // does not match its hash, as after a power loss. A daemon links Git's
@@ -475,21 +494,23 @@ func runtimeCopy(home *state.Home, goos string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(self)
+	buf := make([]byte, runtimeBufSize)
+	sum, selfSize, err := hashFile(self, buf)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(data)
 	dir := filepath.Join(home.RuntimesDir(), hex.EncodeToString(sum[:]))
 	path := filepath.Join(dir, "slimtree")
-	if copied, err := os.ReadFile(path); err == nil && sha256.Sum256(copied) == sum {
-		return path, nil
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() && info.Size() == selfSize {
+		if copiedSum, _, err := hashFile(path, buf); err == nil && copiedSum == sum {
+			return path, nil
+		}
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	tmp := filepath.Join(dir, ".slimtree-"+strconv.Itoa(os.Getpid()))
-	if err := writeRuntime(tmp, path, data); err != nil {
+	if err := writeRuntime(tmp, path, self); err != nil {
 		os.Remove(tmp)
 		return "", err
 	}
@@ -506,9 +527,9 @@ func runningBinary(goos string) (string, error) {
 	return os.Executable()
 }
 
-// writeRuntime writes data to tmp, syncs it, and renames it to path.
-func writeRuntime(tmp, path string, data []byte) error {
-	if err := execfile.Write(tmp, data, 0o700); err != nil {
+// writeRuntime copies src to tmp, syncs it, and renames it to path.
+func writeRuntime(tmp, path, src string) error {
+	if err := execfile.CopyFile(tmp, src, 0o700); err != nil {
 		return err
 	}
 	f, err := os.Open(tmp)

@@ -27,33 +27,71 @@ func newRefreshRetrier(interval time.Duration) *retrier {
 func (s *Service) refreshLoop(rt *repoRuntime) {
 	s.mu.Lock()
 	baseInterval := rt.cfg.RefreshInterval
+	disabled := rt.cfg.RemoteRefreshDisabled
 	s.mu.Unlock()
 	if baseInterval <= 0 {
 		baseInterval = 30 * time.Second
 	}
 	retry := newRefreshRetrier(baseInterval)
-	ticker := time.NewTicker(baseInterval)
-	defer ticker.Stop()
-	ticks := ticker.C
-	if s.refreshTicks != nil {
-		ticks = s.refreshTicks
+	var ticker *time.Ticker
+	var ticks <-chan time.Time
+	stopTicker := func() {
+		if ticker != nil {
+			ticker.Stop()
+			ticker = nil
+		}
+		ticks = nil
+	}
+	startTicker := func(d time.Duration) {
+		if s.refreshTicks != nil {
+			ticks = s.refreshTicks
+			return
+		}
+		if ticker == nil {
+			ticker = time.NewTicker(d)
+		} else {
+			ticker.Reset(d)
+		}
+		ticks = ticker.C
+	}
+	resetTicker := func(d time.Duration) {
+		if ticker != nil {
+			ticker.Reset(d)
+		}
+	}
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
+	if !disabled {
+		startTicker(baseInterval)
 	}
 	for {
 		select {
 		case <-rt.ctx.Done():
 			return
 		case interval := <-rt.refresh:
-			if interval <= 0 {
+			s.mu.Lock()
+			disabled = rt.cfg.RemoteRefreshDisabled
+			s.mu.Unlock()
+			if interval > 0 {
+				baseInterval = interval
+				retry = newRefreshRetrier(baseInterval)
+			}
+			if disabled {
+				stopTicker()
 				continue
 			}
-			baseInterval = interval
-			retry = newRefreshRetrier(baseInterval)
-			ticker.Reset(baseInterval)
+			if interval > 0 || ticks == nil {
+				startTicker(baseInterval)
+			}
 		case <-ticks:
 			s.mu.Lock()
 			cfg := rt.cfg
 			s.mu.Unlock()
 			if cfg.RemoteRefreshDisabled {
+				stopTicker()
 				continue
 			}
 			// A preparation fetches into the same tracking ref, and two
@@ -79,18 +117,29 @@ func (s *Service) refreshLoop(rt *repoRuntime) {
 				}
 				s.mu.Lock()
 				rt.fetch.state = fetchFailed
+				disabled = rt.cfg.RemoteRefreshDisabled
 				s.mu.Unlock()
-				ticker.Reset(s.retryFailure(cfg, retry, err, s.runtimeState(rt)))
+				delay := s.retryFailure(cfg, retry, err, s.runtimeState(rt))
+				if disabled {
+					stopTicker()
+				} else {
+					resetTicker(delay)
+				}
 				continue
 			}
 			retry.succeed()
-			ticker.Reset(baseInterval)
 			s.mu.Lock()
 			rt.fetch.state, rt.fetch.at = fetchOK, time.Now()
 			if abErr == nil {
 				rt.fetch.ahead, rt.fetch.behind, rt.fetch.diverged = state.ahead, state.behind, state.diverged
 			}
+			disabled = rt.cfg.RemoteRefreshDisabled
 			s.mu.Unlock()
+			if disabled {
+				stopTicker()
+			} else {
+				resetTicker(baseInterval)
+			}
 			s.recordRuntimeState(rt, phaseFetch)
 		}
 	}

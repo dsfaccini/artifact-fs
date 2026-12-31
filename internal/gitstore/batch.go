@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cloudflare/artifact-fs/internal/auth"
 	"github.com/cloudflare/artifact-fs/internal/model"
@@ -30,7 +31,10 @@ type fetchBlobResult struct {
 	err  error
 }
 
-const maxReadBlobBytes int64 = 1<<31 - 1
+const (
+	maxReadBlobBytes int64 = 1<<31 - 1
+	batchIdleTimeout       = 60 * time.Second
+)
 
 // CloseBatchPool stops the git cat-file --batch processes that read gitDir's
 // objects, and fails the reads waiting for one. A later read starts new ones.
@@ -316,7 +320,16 @@ func (s *Store) getPool(gitDir string) (*batchPool, error) {
 	if p, ok := s.pools[gitDir]; ok {
 		return p, nil
 	}
-	p := &batchPool{gitDir: gitDir, env: s.lazyFetchEnv, logger: s.logger, maxSize: s.poolMaxSize, all: map[*batchCatFile]struct{}{}, changed: make(chan struct{}), testHookStarting: s.testHookBatchStarting}
+	p := &batchPool{
+		gitDir:           gitDir,
+		env:              s.lazyFetchEnv,
+		logger:           s.logger,
+		maxSize:          s.poolMaxSize,
+		idleTimeout:      batchIdleTimeout,
+		all:              map[*batchCatFile]struct{}{},
+		changed:          make(chan struct{}),
+		testHookStarting: s.testHookBatchStarting,
+	}
 	s.pools[gitDir] = p
 	return p, nil
 }
@@ -324,16 +337,19 @@ func (s *Store) getPool(gitDir string) (*batchPool, error) {
 // batchPool maintains a pool of reusable cat-file --batch processes so
 // multiple hydrator workers can fetch blobs concurrently.
 type batchPool struct {
-	mu       sync.Mutex
-	free     []*batchCatFile
-	gitDir   string
-	env      func() ([]string, error)
-	logger   *slog.Logger
-	maxSize  int
-	creating int
-	all      map[*batchCatFile]struct{}
-	closed   bool
-	changed  chan struct{}
+	mu          sync.Mutex
+	free        []*batchCatFile
+	gitDir      string
+	env         func() ([]string, error)
+	logger      *slog.Logger
+	maxSize     int
+	idleTimeout time.Duration
+	idleTimer   *time.Timer
+	creating    int
+	all         map[*batchCatFile]struct{}
+	closed      bool
+	changed     chan struct{}
+	evicting    sync.WaitGroup
 	// testHookStarting is the Store's testHookBatchStarting.
 	testHookStarting func()
 }
@@ -347,7 +363,12 @@ func (p *batchPool) acquire(ctx context.Context) (*batchCatFile, error) {
 		}
 		if n := len(p.free); n > 0 {
 			b := p.free[n-1]
+			p.free[n-1] = nil
 			p.free = p.free[:n-1]
+			if len(p.free) == 0 && p.idleTimer != nil {
+				p.idleTimer.Stop()
+				p.idleTimer = nil
+			}
 			p.mu.Unlock()
 			if b.alive() {
 				return b, nil
@@ -396,7 +417,11 @@ func (p *batchPool) release(b *batchCatFile) {
 	}
 	p.mu.Lock()
 	if !p.closed && len(p.all) <= p.maxSize {
+		b.lastUsed = time.Now()
 		p.free = append(p.free, b)
+		if p.idleTimeout > 0 && p.idleTimer == nil {
+			p.idleTimer = time.AfterFunc(p.idleTimeout, p.evictIdle)
+		}
 		p.signalLocked()
 		p.mu.Unlock()
 		return
@@ -422,6 +447,55 @@ func (p *batchPool) signalLocked() {
 	p.changed = make(chan struct{})
 }
 
+func (p *batchPool) evictIdle() {
+	p.mu.Lock()
+	if p.closed || p.idleTimeout <= 0 {
+		p.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	cutoff := now.Add(-p.idleTimeout)
+	var evicted []*batchCatFile
+	keep := 0
+	for _, b := range p.free {
+		if !b.lastUsed.After(cutoff) {
+			delete(p.all, b)
+			evicted = append(evicted, b)
+		} else {
+			p.free[keep] = b
+			keep++
+		}
+	}
+	clear(p.free[keep:])
+	p.free = p.free[:keep]
+	if len(p.free) > 0 {
+		delay := max(p.free[0].lastUsed.Add(p.idleTimeout).Sub(now), time.Millisecond)
+		if p.idleTimer != nil {
+			p.idleTimer.Reset(delay)
+		} else {
+			p.idleTimer = time.AfterFunc(delay, p.evictIdle)
+		}
+	} else if p.idleTimer != nil {
+		p.idleTimer.Stop()
+		p.idleTimer = nil
+	}
+	if len(evicted) > 0 {
+		p.evicting.Add(1)
+		p.signalLocked()
+	}
+	p.mu.Unlock()
+	if len(evicted) == 0 {
+		return
+	}
+	defer p.evicting.Done()
+	for _, b := range evicted {
+		b.terminate()
+	}
+	for _, b := range evicted {
+		b.kill()
+	}
+}
+
 func (p *batchPool) closeAll() {
 	p.mu.Lock()
 	if p.closed {
@@ -429,6 +503,10 @@ func (p *batchPool) closeAll() {
 		return
 	}
 	p.closed = true
+	if p.idleTimer != nil {
+		p.idleTimer.Stop()
+		p.idleTimer = nil
+	}
 	all := make([]*batchCatFile, 0, len(p.all))
 	for b := range p.all {
 		all = append(all, b)
@@ -445,6 +523,7 @@ func (p *batchPool) closeAll() {
 	for _, b := range all {
 		b.kill()
 	}
+	p.evicting.Wait()
 }
 
 func (p *batchPool) setMaxSize(n int) {
@@ -454,9 +533,14 @@ func (p *batchPool) setMaxSize(n int) {
 	for len(p.all) > n && len(p.free) > 0 {
 		idx := len(p.free) - 1
 		b := p.free[idx]
+		p.free[idx] = nil
 		p.free = p.free[:idx]
 		delete(p.all, b)
 		extras = append(extras, b)
+	}
+	if len(p.free) == 0 && p.idleTimer != nil {
+		p.idleTimer.Stop()
+		p.idleTimer = nil
 	}
 	p.signalLocked()
 	p.mu.Unlock()
@@ -476,6 +560,7 @@ type batchCatFile struct {
 	stdout     *bufio.Reader
 	stderr     *gitStderrLogger
 	logger     *slog.Logger
+	lastUsed   time.Time
 	closeOnce  sync.Once
 	// terminateOnce guards the signals, which closeAll sends before kill.
 	terminateOnce sync.Once

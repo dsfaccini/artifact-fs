@@ -1782,6 +1782,20 @@ func TestReadChangesSinceDistrustsALogMissingATrigger(t *testing.T) {
 	}
 }
 
+func TestReadChangesSinceHandlesEmptyInstanceAndEmptyChanges(t *testing.T) {
+	s, cfg := testStore(t)
+	got := changesSince(t, cfg, 0)
+	if got.Instance == "" || got.Seq != 0 || len(got.Paths) != 0 {
+		t.Fatalf("fresh ReadChangesSince = %+v, want non-empty instance, seq 0, no paths", got)
+	}
+	if _, err := s.db.Exec(`DELETE FROM overlay_instance`); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok, err := ReadChangesSince(context.Background(), cfg, 0); err != nil || ok || got.Instance != "" {
+		t.Fatalf("ReadChangesSince with empty overlay_instance = %+v, %v, %v; want empty, false, nil", got, ok, err)
+	}
+}
+
 // The FSMonitor hook reads the change log while the daemon writes the
 // overlay, so its read never waits for the write lock.
 func TestReadChangesSinceReadsWhileAWriterHoldsTheLock(t *testing.T) {

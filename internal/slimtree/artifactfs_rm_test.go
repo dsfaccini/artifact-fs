@@ -953,3 +953,27 @@ func TestRmNoArchiveLeavesNoArtifactFSArchive(t *testing.T) {
 	}
 	requireGone(t, filepath.Join(home.Dir(), "archives"))
 }
+
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestWriteStateArchivePropagatesFlushError(t *testing.T) {
+	dir := t.TempDir()
+	stateDir := filepath.Join(dir, "state")
+	gitDir := filepath.Join(dir, "gitdir")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(gitDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stateDir, "small"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("disk full")
+	r := state.Record{StateDir: stateDir, GitDir: gitDir}
+	if err := writeStateArchive(t.Context(), failingWriter{err: boom}, r, nil, io.Discard); !errors.Is(err, boom) {
+		t.Fatalf("writeStateArchive error = %v, want %v", err, boom)
+	}
+}

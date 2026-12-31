@@ -278,6 +278,44 @@ func TestOpenForReadingWaitsOutLocksAndKeepsTheJournalMode(t *testing.T) {
 	}
 }
 
+func TestOpenForReadingCapsPoolToOneConnection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "meta.sqlite")
+	initDB, err := OpenDB(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initDB.Close()
+
+	db, err := OpenForReading(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if got := db.Stats().MaxOpenConnections; got != 1 {
+		t.Fatalf("MaxOpenConnections = %d, want 1", got)
+	}
+	ctx := t.Context()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TEMP TABLE reused (x)`); err != nil {
+		conn.Close()
+		t.Fatal(err)
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var kept int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM temp.sqlite_master WHERE name = 'reused'`).Scan(&kept); err != nil {
+		t.Fatal(err)
+	}
+	if kept != 1 {
+		t.Fatalf("temp table count = %d, want 1 (same pooled connection)", kept)
+	}
+}
+
 func TestMigratedComparesUserVersionWithTheMigrations(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "meta.sqlite")
 	db, err := OpenDB(path)

@@ -231,7 +231,7 @@ func (s *Service) updateRuntimeRefresh(rt *repoRuntime, policy model.RefreshPoli
 	interval := policy.RefreshInterval
 	refresh := rt.refresh
 	s.mu.Unlock()
-	if refresh != nil && interval > 0 {
+	if refresh != nil {
 		select {
 		case refresh <- interval:
 		default:
