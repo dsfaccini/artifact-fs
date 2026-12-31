@@ -314,7 +314,8 @@ const (
 // daemon's control socket.
 func writeStateArchive(ctx context.Context, w io.Writer, r state.Record, excludes []string, stderr io.Writer) error {
 	bw := bufio.NewWriterSize(w, archiveWriteBufSize)
-	gz := gzip.NewWriter(bw)
+	gz := newParallelGzip(bw, gzip.DefaultCompression)
+	defer gz.Abort()
 	tw := tar.NewWriter(gz)
 	buf := make([]byte, archiveCopyBufSize)
 	if err := addTree(ctx, tw, r.StateDir, "state", excludedOverlayFiles(ctx, r.StateDir, excludes, stderr), buf); err != nil {
