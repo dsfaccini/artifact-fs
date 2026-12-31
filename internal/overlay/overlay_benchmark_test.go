@@ -88,3 +88,29 @@ func BenchmarkOverlayWriteSync4KiB(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkReadChangesSince(b *testing.B) {
+	s := benchStore(b)
+	ctx := context.Background()
+	for i := range 20 {
+		path := "f" + strconv.Itoa(i)
+		if _, err := s.CreateFile(ctx, path, 0o644); err != nil {
+			b.Fatal(err)
+		}
+		if err := s.FlushFile(ctx, path); err != nil {
+			b.Fatal(err)
+		}
+	}
+	initial, ok, err := ReadChangesSince(ctx, s.repo, 0)
+	if err != nil || !ok {
+		b.Fatalf("ReadChangesSince = %v, %v", ok, err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		got, ok, err := ReadChangesSince(ctx, s.repo, initial.Seq)
+		if err != nil || !ok || got.Instance != initial.Instance {
+			b.Fatalf("ReadChangesSince = %+v, %v, %v", got, ok, err)
+		}
+	}
+}

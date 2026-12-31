@@ -428,6 +428,39 @@ func TestRuntimeCopyIsTheRunningBinary(t *testing.T) {
 		t.Fatalf("the truncated runtime copy holds %d bytes (%v) after runtimeCopy, want %d", len(got), err, len(want))
 	}
 
+	// Same-size byte corruption is detected and replaced.
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte{want[0] ^ 0xff}, 0); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := runtimeCopy(home, runtime.GOOS); err != nil || again != path {
+		t.Fatalf("runtimeCopy after same-size corruption = %q, %v; want %s", again, err, path)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("the corrupted runtime copy was not repaired (%v)", err)
+	}
+
+	// A symlink at the runtime copy path is replaced with a regular file.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(self, path); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := runtimeCopy(home, runtime.GOOS); err != nil || again != path {
+		t.Fatalf("runtimeCopy over a symlink = %q, %v; want %s", again, err, path)
+	}
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("runtime copy after replacing symlink: mode = %v, err = %v; want regular file", info, err)
+	}
+
 	// A directory with a file in it takes the copy's name, so the rename fails.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)

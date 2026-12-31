@@ -94,7 +94,13 @@ func IsBusy(err error) bool {
 // records in the file. Like any SQLite open, its first connection creates an
 // empty database file when none exists.
 func OpenForReading(path string) (*sql.DB, error) {
-	return sql.Open("sqlite", dsn(path))
+	db, err := sql.Open("sqlite", dsn(path))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	return db, nil
 }
 
 // A Migration changes the schema inside the transaction Migrate holds on
