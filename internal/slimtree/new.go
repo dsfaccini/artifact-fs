@@ -1,6 +1,7 @@
 package slimtree
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cloudflare/artifact-fs/internal/apfsclone"
@@ -77,30 +80,63 @@ func makeWorktree(ctx context.Context, home *state.Home, o newOptions, stdout, s
 	if o.track && o.from == "" {
 		return "", "", errors.New("--track needs --from, the branch to track")
 	}
-	detached := ""
-	if o.detach != "" {
-		var err error
-		if detached, err = refCommit(ctx, ".", o.detach+"^{commit}"); err != nil {
-			return "", "", err
+	var (
+		detached   string
+		branchOut  []byte
+		targetErr  error
+		revOut     []byte
+		revErr     error
+		baseCfgOut []byte
+		baseCfgErr error
+	)
+	var preWG sync.WaitGroup
+	preWG.Go(func() {
+		if o.detach != "" {
+			detached, targetErr = refCommit(ctx, ".", o.detach+"^{commit}")
+		} else {
+			branchOut, targetErr = apfsclone.Git(ctx, ".", "check-ref-format", "--branch", o.branch)
 		}
+	})
+	preWG.Go(func() {
+		revOut, revErr = apfsclone.Git(ctx, ".", "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel")
+	})
+	preWG.Go(func() {
+		baseCfgOut, baseCfgErr = apfsclone.Git(ctx, ".", "config", "--type=path", "--get", "slimtree.base")
+	})
+	preWG.Wait()
+
+	if targetErr != nil {
+		return "", "", targetErr
+	}
+	if o.detach != "" {
 		if detached == "" {
 			return "", "", fmt.Errorf("%s names no commit", o.detach)
 		}
 	} else {
-		out, err := apfsclone.Git(ctx, ".", "check-ref-format", "--branch", o.branch)
-		if err != nil {
-			return "", "", err
-		}
 		// check-ref-format expands @{-1}.
-		if strings.TrimSpace(string(out)) != o.branch {
+		if strings.TrimSpace(string(branchOut)) != o.branch {
 			return "", "", fmt.Errorf("%s is not a branch name", o.branch)
 		}
 	}
-	repo, err := commonDir(ctx, "slimtree new")
-	if err != nil {
-		return "", "", err
+
+	var repo, top string
+	if revErr == nil {
+		if commonRaw, topRaw, ok := strings.Cut(strings.TrimSpace(string(revOut)), "\n"); ok {
+			var err error
+			if repo, err = state.Canonical(commonRaw); err != nil {
+				return "", "", err
+			}
+			top = topRaw
+		}
 	}
-	base, err := baseWorktree(ctx, repo)
+	if repo == "" {
+		var err error
+		repo, err = commonDir(ctx, "slimtree new")
+		if err != nil {
+			return "", "", err
+		}
+	}
+	base, err := resolveBaseWorktree(ctx, repo, top, baseCfgOut, baseCfgErr)
 	if err != nil {
 		return "", "", err
 	}
@@ -126,11 +162,48 @@ func makeWorktree(ctx context.Context, home *state.Home, o newOptions, stdout, s
 	}
 	defer lock.Unlock()
 
-	existing := ""
+	from := o.from
+	if from == "" {
+		from = "HEAD"
+	}
+	var (
+		existing    string
+		existingErr error
+		start       string
+		startErr    error
+		symOut      []byte
+		symErr      error
+		unset       []string
+		unsetErr    error
+		listed      map[string]gitWorktree
+		listedErr   error
+	)
+	var lockWG sync.WaitGroup
+	lockWG.Go(func() {
+		listed, listedErr = worktreeList(ctx, repo)
+	})
 	if detached == "" {
-		if existing, err = refCommit(ctx, ".", "refs/heads/"+o.branch); err != nil {
-			return "", "", err
+		lockWG.Go(func() {
+			existing, existingErr = refCommit(ctx, ".", "refs/heads/"+o.branch)
+		})
+		lockWG.Go(func() {
+			start, startErr = refCommit(ctx, ".", from+"^{commit}")
+		})
+		if o.track {
+			lockWG.Go(func() {
+				// git worktree add resolves its start in the base, where
+				// @{upstream} and @{-1} can name another branch.
+				symOut, symErr = apfsclone.Git(ctx, ".", "rev-parse", "--symbolic-full-name", o.from)
+			})
+			lockWG.Go(func() {
+				unset, unsetErr = absentKeys(ctx, base, "branch."+o.branch, trackingKeys)
+			})
 		}
+	}
+	lockWG.Wait()
+
+	if existingErr != nil {
+		return "", "", existingErr
 	}
 	rb := rollback{repo: repo, base: base, dest: dest, branch: o.branch}
 	commit, addArgs := o.branch, []string(nil)
@@ -141,39 +214,33 @@ func makeWorktree(ctx context.Context, home *state.Home, o newOptions, stdout, s
 		return "", "", fmt.Errorf("the branch %s exists; drop --from to check it out", o.branch)
 	case existing != "":
 	default:
-		from := o.from
-		if from == "" {
-			from = "HEAD"
+		if startErr != nil {
+			return "", "", startErr
 		}
-		if rb.start, err = refCommit(ctx, ".", from+"^{commit}"); err != nil {
-			return "", "", err
-		}
+		rb.start = start
 		if rb.start == "" {
 			return "", "", fmt.Errorf("%s names no commit", from)
 		}
 		commit, addArgs = rb.start, []string{"-b", o.branch}
 		if o.track {
-			// git worktree add resolves its start in the base, where
-			// @{upstream} and @{-1} can name another branch.
-			out, err := apfsclone.Git(ctx, ".", "rev-parse", "--symbolic-full-name", o.from)
-			if err != nil {
-				return "", "", err
+			if symErr != nil {
+				return "", "", symErr
 			}
-			commit = strings.TrimSpace(string(out))
+			commit = strings.TrimSpace(string(symOut))
 			if !strings.HasPrefix(commit, "refs/heads/") && !strings.HasPrefix(commit, "refs/remotes/") {
 				return "", "", fmt.Errorf("--track needs --from to name a branch, and %s names none", o.from)
 			}
 			addArgs = []string{"--track", "-b", o.branch}
-			if rb.unset, err = absentKeys(ctx, base, "branch."+o.branch, trackingKeys); err != nil {
-				return "", "", err
+			if unsetErr != nil {
+				return "", "", unsetErr
 			}
+			rb.unset = unset
 		}
 	}
 	// A rollback removes the worktree git registers at dest, which must then
 	// be the one new made.
-	listed, err := worktreeList(ctx, repo)
-	if err != nil {
-		return "", "", err
+	if listedErr != nil {
+		return "", "", listedErr
 	}
 	if _, ok := listed[dest]; ok {
 		return "", "", fmt.Errorf("git already registers a worktree at %s", dest)
@@ -223,18 +290,49 @@ var trackingKeys = []string{"remote", "merge", "rebase"}
 // absentKeys returns those of keys that the config section section in dir
 // does not set.
 func absentKeys(ctx context.Context, dir, section string, keys []string) ([]string, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	escapedKeys := make([]string, len(keys))
+	for i, k := range keys {
+		escapedKeys[i] = escapePOSIXERE(k)
+	}
+	pattern := "^" + escapePOSIXERE(section+".") + "(" + strings.Join(escapedKeys, "|") + ")$"
+	out, err := apfsclone.Git(ctx, dir, "config", "--name-only", "--null", "--get-regexp", pattern)
+	var exit *exec.ExitError
+	switch {
+	case errors.As(err, &exit) && exit.ExitCode() == 1:
+		return slices.Clone(keys), nil
+	case err != nil:
+		return nil, err
+	}
+	present := map[string]bool{}
+	for name := range bytes.SplitSeq(out, []byte{0}) {
+		if len(name) > 0 {
+			present[string(name)] = true
+		}
+	}
 	var absent []string
 	for _, k := range keys {
-		_, err := apfsclone.Git(ctx, dir, "config", "--get", section+"."+k)
-		var exit *exec.ExitError
-		switch {
-		case errors.As(err, &exit) && exit.ExitCode() == 1:
+		if !present[section+"."+k] {
 			absent = append(absent, k)
-		case err != nil:
-			return nil, err
 		}
 	}
 	return absent, nil
+}
+
+// escapePOSIXERE escapes POSIX extended regular expression metacharacters in s.
+func escapePOSIXERE(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := range len(s) {
+		switch s[i] {
+		case '^', '.', '[', '$', '(', ')', '|', '*', '+', '?', '{', '\\':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // rollback is what a failed new can have made.
@@ -345,33 +443,37 @@ func exists(path string) bool {
 	return err == nil
 }
 
-// baseWorktree returns the worktree of repo, a canonical common dir, whose
-// files new clones: the one git config slimtree.base names, else the main
-// worktree.
-func baseWorktree(ctx context.Context, repo string) (string, error) {
-	out, err := apfsclone.Git(ctx, ".", "config", "--type=path", "--get", "slimtree.base")
-	base := strings.TrimSpace(string(out))
+// resolveBaseWorktree returns the worktree of repo, a canonical common dir,
+// whose files new clones: the one git config slimtree.base names, else the
+// main worktree. top, when non-empty, is the current worktree's toplevel as
+// reported by git rev-parse for repo.
+func resolveBaseWorktree(ctx context.Context, repo, top string, cfgOut []byte, cfgErr error) (string, error) {
+	base := strings.TrimSpace(string(cfgOut))
 	var exit *exec.ExitError
 	switch {
-	case errors.As(err, &exit) && exit.ExitCode() == 1:
+	case errors.As(cfgErr, &exit) && exit.ExitCode() == 1:
 		// Git's main worktree is the directory that holds the common dir.
 		if filepath.Base(repo) != ".git" {
 			return "", fmt.Errorf("%s has no main worktree to clone; set git config slimtree.base to a worktree of it", repo)
 		}
 		base = filepath.Dir(repo)
-	case err != nil:
-		return "", err
+	case cfgErr != nil:
+		return "", cfgErr
 	case !filepath.IsAbs(base):
 		return "", fmt.Errorf("slimtree.base %s is not an absolute path", base)
 	}
+	var err error
 	if base, err = state.Canonical(base); err != nil {
 		return "", err
 	}
-	out, err = apfsclone.Git(ctx, base, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel")
+	if top != "" && state.SamePath(top, base) {
+		return base, nil
+	}
+	out, err := apfsclone.Git(ctx, base, "rev-parse", "--path-format=absolute", "--git-common-dir", "--show-toplevel")
 	if err != nil {
 		return "", fmt.Errorf("the base %s: %w", base, err)
 	}
-	if common, top, ok := strings.Cut(strings.TrimSpace(string(out)), "\n"); ok && state.SamePath(common, repo) && state.SamePath(top, base) {
+	if common, baseTop, ok := strings.Cut(strings.TrimSpace(string(out)), "\n"); ok && state.SamePath(common, repo) && state.SamePath(baseTop, base) {
 		return base, nil
 	}
 	return "", fmt.Errorf("the base %s is not the top directory of a worktree of %s; set git config slimtree.base to one", base, repo)

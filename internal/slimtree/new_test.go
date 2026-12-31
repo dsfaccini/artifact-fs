@@ -11,7 +11,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cloudflare/artifact-fs/internal/execfile"
@@ -593,10 +595,13 @@ func TestNewRollbackKeepsABranchThatMoved(t *testing.T) {
 	path := filepath.Join(filepath.Dir(main), "main-feat")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	var once sync.Once
 	cloneWith(t, func(src, dst string) error {
-		if strings.HasPrefix(dst, path+string(filepath.Separator)) && ctx.Err() == nil {
-			gitIn(t, main, "update-ref", "refs/heads/feat", strings.TrimSpace(moved))
-			cancel()
+		if strings.HasPrefix(dst, path+string(filepath.Separator)) {
+			once.Do(func() {
+				gitIn(t, main, "update-ref", "refs/heads/feat", strings.TrimSpace(moved))
+				cancel()
+			})
 		}
 		return copyClone(src, dst)
 	})
@@ -971,4 +976,29 @@ func TestRmNoArchiveKeepsNoArchive(t *testing.T) {
 		t.Fatalf("recovery refs = %q, want none", refs)
 	}
 	requireGone(t, filepath.Join(homeDir, "archives"))
+}
+
+func TestAbsentKeysEscapesBranchNameMetacharacters(t *testing.T) {
+	for _, tc := range []struct {
+		branch string
+		decoy  string
+	}{
+		{branch: "feat/a.b+c(1)$2", decoy: "feat/axb+c(1)$2"},
+		{branch: "feat/a{1}b]c", decoy: "feat/a1b]c"},
+		{branch: "feat/UpperCase", decoy: "feat/uppercase"},
+	} {
+		t.Run(tc.branch, func(t *testing.T) {
+			repo := t.TempDir()
+			gitIn(t, repo, "init", "-q")
+			gitIn(t, repo, "config", "branch."+tc.branch+".remote", "origin")
+			gitIn(t, repo, "config", "branch."+tc.decoy+".merge", "refs/heads/main")
+			got, err := absentKeys(t.Context(), repo, "branch."+tc.branch, trackingKeys)
+			if err != nil {
+				t.Fatalf("absentKeys: %v", err)
+			}
+			if want := []string{"merge", "rebase"}; !slices.Equal(got, want) {
+				t.Fatalf("absentKeys = %q, want %q", got, want)
+			}
+		})
+	}
 }

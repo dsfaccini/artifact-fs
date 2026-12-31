@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -299,6 +300,7 @@ func copyClone(src, dst string) error {
 type recorder struct {
 	clone    Clonefile
 	worktree string
+	mu       sync.Mutex
 	cloned   []string
 }
 
@@ -315,7 +317,9 @@ func newRecorder(worktree string) *recorder {
 func (r *recorder) Clone(src, dst string) error {
 	err := r.clone(src, dst)
 	if rel, relErr := filepath.Rel(r.worktree, dst); err == nil && relErr == nil && !strings.HasPrefix(rel, "..") {
+		r.mu.Lock()
 		r.cloned = append(r.cloned, filepath.ToSlash(rel))
+		r.mu.Unlock()
 	}
 	return err
 }
@@ -330,6 +334,7 @@ func TestAddMatchesGitWorktreeAdd(t *testing.T) {
 
 	// dirty.txt is dirty in the base, changed.txt changed upstream, and link
 	// is a symlink. hidden.txt is cloned, then rewritten.
+	slices.Sort(rec.cloned)
 	if want := []string{".gitignore", "Makefile", "README.md", "bin/run.sh", "data/blob.bin", "hidden.txt"}; !slices.Equal(rec.cloned, want) {
 		t.Fatalf("cloned %q, want %q", rec.cloned, want)
 	}
@@ -926,4 +931,59 @@ func TestLockFileReleasesTheLockAForkedChildHolds(t *testing.T) {
 	gittest.HoldForkedCopies(t, path)
 	unlock()
 	gittest.RequireFlockFree(t, path)
+}
+
+func TestRefuseConvertingConfigSemantics(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		config string
+		want   string
+	}{
+		{
+			name:   "valueless core.autocrlf is true",
+			config: "[core]\n\tautocrlf\n",
+			want:   "core.autocrlf=true",
+		},
+		{
+			name:   "numeric core.autocrlf is true",
+			config: "[core]\n\tautocrlf = 2\n",
+			want:   "core.autocrlf=true",
+		},
+		{
+			name:   "overridden core.autocrlf=false is accepted",
+			config: "[core]\n\tautocrlf = true\n\tautocrlf = false\n",
+		},
+		{
+			name:   "overridden empty attr.tree is accepted",
+			config: "[attr]\n\ttree = HEAD\n\ttree =\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := t.TempDir()
+			run(t, repo, "init", "-q")
+			f, err := os.OpenFile(filepath.Join(repo, ".git", "config"), os.O_WRONLY|os.O_APPEND, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.WriteString("\n" + tc.config); err != nil {
+				f.Close()
+				t.Fatal(err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			err = refuseConvertingConfig(t.Context(), repo)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("refuseConvertingConfig = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("refuseConvertingConfig = %v, want error containing %q", err, tc.want)
+			}
+		})
+	}
 }
