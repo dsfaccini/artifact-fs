@@ -1748,9 +1748,23 @@ func logChanges(ctx context.Context, tx *sql.Tx, paths ...string) error {
 // sorts only the delta, instead of walking the whole path index in order.
 const changesSinceQuery = `SELECT path FROM overlay_changes WHERE seq > ? ORDER BY +path`
 
-// hookChangesQuery also returns every path with uncommitted writes, whose
-// later writes log no change until a flush.
-const hookChangesQuery = `SELECT path FROM overlay_changes WHERE seq > ? UNION SELECT path FROM overlay_pending ORDER BY 1`
+// hookChangesAllQuery scans overlay_changes through its covering path index
+// when since <= 0 returns every row, avoiding a sort of the whole table.
+// hookChangesSinceQuery searches the rowid primary key when since > 0, so a
+// small or empty delta does not scan the entire path index. Both also return
+// every path with uncommitted writes, whose later writes log no change until
+// a flush.
+const (
+	hookChangesAllQuery   = `SELECT path FROM overlay_changes WHERE seq > ? UNION SELECT path FROM overlay_pending ORDER BY 1`
+	hookChangesSinceQuery = `SELECT path FROM overlay_changes NOT INDEXED WHERE seq > ? UNION SELECT path FROM overlay_pending ORDER BY 1`
+)
+
+func hookChangesQuery(since int64) string {
+	if since > 0 {
+		return hookChangesSinceQuery
+	}
+	return hookChangesAllQuery
+}
 
 // Changes is one consistent read of an overlay database's change log.
 type Changes struct {
@@ -1798,7 +1812,7 @@ func ReadChangesSince(ctx context.Context, cfg model.RepoPaths, since int64) (ch
 		return Changes{}, false, nil
 	}
 	changes.Instance = instance.String
-	rows, err := tx.QueryContext(ctx, hookChangesQuery, since)
+	rows, err := tx.QueryContext(ctx, hookChangesQuery(since), since)
 	if err != nil {
 		return Changes{}, false, err
 	}

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1768,6 +1769,151 @@ func TestChangesSinceQuerySearchesTheSequenceRange(t *testing.T) {
 	}
 	if len(plan) == 0 || !strings.HasPrefix(plan[0], "SEARCH overlay_changes USING INTEGER PRIMARY KEY") {
 		t.Fatalf("query plan = %q, want a search of the seq range", plan)
+	}
+}
+
+func explainQueryPlan(t *testing.T, db *sql.DB, query string, args ...int64) []string {
+	t.Helper()
+	// Pass parameters individually so we never build a []any slice.
+	var rows *sql.Rows
+	var err error
+	switch len(args) {
+	case 0:
+		rows, err = db.Query(`EXPLAIN QUERY PLAN ` + query)
+	case 1:
+		rows, err = db.Query(`EXPLAIN QUERY PLAN `+query, args[0])
+	default:
+		t.Fatalf("unsupported arg count %d", len(args))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, unused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
+func TestHookChangesQuerySearchesTheSequenceRange(t *testing.T) {
+	s, _ := testStore(t)
+	sincePlan := explainQueryPlan(t, s.db, hookChangesSinceQuery, 1)
+	foundSearch := false
+	for _, step := range sincePlan {
+		if strings.Contains(step, "SCAN overlay_changes") {
+			t.Fatalf("since > 0 query plan scans overlay_changes: %q", sincePlan)
+		}
+		if strings.HasPrefix(step, "SEARCH overlay_changes USING INTEGER PRIMARY KEY") {
+			foundSearch = true
+		}
+	}
+	if !foundSearch {
+		t.Fatalf("since > 0 query plan = %q, want SEARCH overlay_changes USING INTEGER PRIMARY KEY", sincePlan)
+	}
+
+	allPlan := explainQueryPlan(t, s.db, hookChangesAllQuery, 0)
+	foundCovering := false
+	for _, step := range allPlan {
+		if strings.Contains(step, "SCAN overlay_changes USING COVERING INDEX") {
+			foundCovering = true
+		}
+	}
+	if !foundCovering {
+		t.Fatalf("since == 0 query plan = %q, want SCAN overlay_changes USING COVERING INDEX", allPlan)
+	}
+}
+
+func TestReadChangesSinceMatchesAcrossSinceValuesAndPending(t *testing.T) {
+	s, cfg := testStore(t)
+	ctx := context.Background()
+
+	// Create and flush initial files in unsorted order.
+	for _, name := range []string{"b.txt", "a.txt"} {
+		if _, err := s.CreateFile(ctx, name, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FlushFile(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mid := changesSince(t, cfg, 0)
+	for _, name := range []string{"d.txt", "c.txt"} {
+		if _, err := s.CreateFile(ctx, name, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.FlushFile(ctx, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	latest := changesSince(t, cfg, 0)
+
+	// Populate overlay_pending with a path only in pending, one overlapping
+	// seq <= mid.Seq, and one overlapping seq > mid.Seq (tests UNION dedup).
+	if _, err := s.CreateFile(ctx, "e-pending.txt", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WriteFile(ctx, "e-pending.txt", 0, []byte("unflushed")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WriteFile(ctx, "a.txt", 0, []byte("dirty-before-mid")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WriteFile(ctx, "d.txt", 0, []byte("dirty-after-mid")); err != nil {
+		t.Fatal(err)
+	}
+
+	// CreateFile on e-pending.txt advanced overlay_changes; capture maxSeq now.
+	afterPending := changesSince(t, cfg, 0)
+	if afterPending.Seq <= latest.Seq {
+		t.Fatalf("seq after CreateFile = %d, want > %d", afterPending.Seq, latest.Seq)
+	}
+
+	cases := []struct {
+		name  string
+		since int64
+		want  []string
+	}{
+		{name: "since_zero", since: 0, want: []string{"a.txt", "b.txt", "c.txt", "d.txt", "e-pending.txt"}},
+		{name: "since_mid", since: mid.Seq, want: []string{"a.txt", "c.txt", "d.txt", "e-pending.txt"}},
+		{name: "since_max", since: afterPending.Seq, want: []string{"a.txt", "d.txt", "e-pending.txt"}},
+		{name: "since_max_int64", since: math.MaxInt64, want: []string{"a.txt", "d.txt", "e-pending.txt"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := changesSince(t, cfg, tc.since)
+			if !slices.Equal(got.Paths, tc.want) {
+				t.Fatalf("ReadChangesSince(%d) = %q, want %q", tc.since, got.Paths, tc.want)
+			}
+			// Verify both SQL forms return identical paths for every since value.
+			allRows, err := s.db.QueryContext(ctx, hookChangesAllQuery, tc.since)
+			if err != nil {
+				t.Fatal(err)
+			}
+			allPaths, err := scanPaths(allRows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sinceRows, err := s.db.QueryContext(ctx, hookChangesSinceQuery, tc.since)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sincePaths, err := scanPaths(sinceRows)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(allPaths, sincePaths) {
+				t.Fatalf("query mismatch at since=%d: all=%q, since=%q", tc.since, allPaths, sincePaths)
+			}
+		})
 	}
 }
 

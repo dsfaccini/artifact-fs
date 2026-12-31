@@ -114,3 +114,37 @@ func BenchmarkReadChangesSince(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkReadChangesSince45k(b *testing.B) {
+	s := benchStore(b)
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO overlay_changes(path) VALUES (?)`)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for i := range 45000 {
+		if _, err := stmt.ExecContext(ctx, "dir/sub/file-"+strconv.Itoa(i)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	stmt.Close()
+	if err := tx.Commit(); err != nil {
+		b.Fatal(err)
+	}
+	initial, ok, err := ReadChangesSince(ctx, s.repo, 0)
+	if err != nil || !ok || len(initial.Paths) != 45000 {
+		b.Fatalf("ReadChangesSince(0) = %d paths, %v, %v", len(initial.Paths), ok, err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		got, ok, err := ReadChangesSince(ctx, s.repo, initial.Seq)
+		if err != nil || !ok || got.Instance != initial.Instance || len(got.Paths) != 0 {
+			b.Fatalf("ReadChangesSince = %+v, %v, %v", got, ok, err)
+		}
+	}
+}
