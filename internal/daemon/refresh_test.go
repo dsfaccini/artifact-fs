@@ -1,11 +1,14 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cloudflare/artifact-fs/internal/model"
@@ -128,4 +131,188 @@ func TestFetchCommandReadsTheRepoAgainUnderTheLock(t *testing.T) {
 	if err := <-fetched; err == nil || !strings.Contains(err.Error(), "remote refresh is disabled") {
 		t.Fatalf("fetch command after set-refresh turned the refresh off = %v, want it refused", err)
 	}
+}
+
+type refreshCountGit struct {
+	model.GitStore
+	fetches atomic.Int32
+}
+
+func (g *refreshCountGit) FetchNonInteractive(context.Context, model.RepoConfig) error {
+	g.fetches.Add(1)
+	return nil
+}
+
+func (g *refreshCountGit) ComputeAheadBehind(context.Context, model.RepoConfig) (int, int, bool, error) {
+	return 0, 0, false, nil
+}
+
+func TestRefreshLoopParksWhenDisabledAndResumesOnEnable(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	svc, err := New(ctx, filepath.Join(t.TempDir(), "artifact-fs"), discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	stub := &refreshCountGit{GitStore: svc.git}
+	svc.git = stub
+
+	cfg := model.RepoConfig{
+		RepoPaths:     model.RepoPaths{ID: "repo", Name: "repo"},
+		RefreshPolicy: model.RefreshPolicy{RefreshInterval: 50 * time.Millisecond, RemoteRefreshDisabled: true},
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		rtCtx, cancel := context.WithCancel(t.Context())
+		rt := &repoRuntime{
+			ctx:     rtCtx,
+			cancel:  cancel,
+			refresh: make(chan time.Duration, 1),
+			cfg:     cfg,
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			svc.refreshLoop(rt)
+		}()
+
+		// Disabled at startup: parks with zero timer wakeups and zero fetches.
+		synctest.Wait()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if got := stub.fetches.Load(); got != 0 {
+			t.Fatalf("fetches while disabled at startup = %d, want 0", got)
+		}
+
+		// Re-enabling starts periodic ticking on the new interval.
+		svc.updateRuntimeRefresh(rt, model.RefreshPolicy{
+			RefreshInterval:       100 * time.Millisecond,
+			RemoteRefreshDisabled: false,
+		})
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		if got := stub.fetches.Load(); got != 2 {
+			t.Fatalf("fetches after re-enabling = %d, want 2", got)
+		}
+
+		// Disabling again stops the ticker and parks with zero further fetches.
+		svc.updateRuntimeRefresh(rt, model.RefreshPolicy{
+			RefreshInterval:       100 * time.Millisecond,
+			RemoteRefreshDisabled: true,
+		})
+		synctest.Wait()
+		before := stub.fetches.Load()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if got := stub.fetches.Load(); got != before {
+			t.Fatalf("fetches after disabling = %d, want %d", got, before)
+		}
+
+		cancel()
+		<-done
+	})
+}
+
+func TestRefreshLoopStopsTickerWhenDisabledWithZeroInterval(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	svc, err := New(ctx, filepath.Join(t.TempDir(), "artifact-fs"), discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	stub := &refreshCountGit{GitStore: svc.git}
+	svc.git = stub
+
+	cfg := model.RepoConfig{
+		RepoPaths:     model.RepoPaths{ID: "repo", Name: "repo"},
+		RefreshPolicy: model.RefreshPolicy{RefreshInterval: 50 * time.Millisecond, RemoteRefreshDisabled: false},
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		rtCtx, cancel := context.WithCancel(t.Context())
+		rt := &repoRuntime{
+			ctx:     rtCtx,
+			cancel:  cancel,
+			refresh: make(chan time.Duration, 1),
+			cfg:     cfg,
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			svc.refreshLoop(rt)
+		}()
+
+		time.Sleep(75 * time.Millisecond)
+		synctest.Wait()
+		if got := stub.fetches.Load(); got != 1 {
+			t.Fatalf("initial fetches = %d, want 1", got)
+		}
+
+		svc.updateRuntimeRefresh(rt, model.RefreshPolicy{RemoteRefreshDisabled: true})
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if got := stub.fetches.Load(); got != 1 {
+			t.Fatalf("fetches after disabling with zero interval = %d, want 1", got)
+		}
+
+		cancel()
+		<-done
+	})
+}
+
+func TestRefreshLoopStopsListeningImmediatelyWhenDisabledWithZeroInterval(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	svc, err := New(ctx, filepath.Join(t.TempDir(), "artifact-fs"), discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = svc.Close() })
+	stub := &refreshCountGit{GitStore: svc.git}
+	svc.git = stub
+
+	cfg := model.RepoConfig{
+		RepoPaths:     model.RepoPaths{ID: "repo", Name: "repo"},
+		RefreshPolicy: model.RefreshPolicy{RefreshInterval: time.Hour, RemoteRefreshDisabled: false},
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		ticks := make(chan time.Time)
+		svc.refreshTicks = ticks
+		rtCtx, cancel := context.WithCancel(t.Context())
+		rt := &repoRuntime{
+			ctx:     rtCtx,
+			cancel:  cancel,
+			refresh: make(chan time.Duration, 1),
+			cfg:     cfg,
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			svc.refreshLoop(rt)
+		}()
+
+		synctest.Wait()
+		ticks <- time.Now()
+		synctest.Wait()
+		if got := stub.fetches.Load(); got != 1 {
+			t.Fatalf("initial fetches = %d, want 1", got)
+		}
+
+		// Disabling with zero interval (as set-refresh never stores) must
+		// wake refreshLoop and stop its ticker immediately instead of waiting
+		// for one final tick.
+		svc.updateRuntimeRefresh(rt, model.RefreshPolicy{RemoteRefreshDisabled: true})
+		synctest.Wait()
+		select {
+		case ticks <- time.Now():
+			t.Fatal("refreshLoop still accepted a tick after disabling with zero interval")
+		default:
+		}
+
+		cancel()
+		<-done
+	})
 }

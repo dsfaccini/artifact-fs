@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -725,5 +726,124 @@ func TestBlobToCacheRemovesDstAfterAFailedWrite(t *testing.T) {
 	}
 	if _, err := os.Stat(dst); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dst stat err = %v, want it removed", err)
+	}
+}
+
+func TestBatchPoolEvictsIdleProcessesAndRespawns(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	run(t, "git", "init", repo)
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte("payload\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(t, "git", "-C", repo, "add", "file.txt")
+	run(t, "git", "-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+	gitDir := filepath.Join(repo, ".git")
+	blobOID := strings.TrimSpace(runOutput(t, "git", "--git-dir", gitDir, "rev-parse", "HEAD:file.txt"))
+
+	store := New(nil)
+	defer store.Close()
+	pool, err := store.getPool(gitDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.mu.Lock()
+	pool.idleTimeout = 30 * time.Millisecond
+	pool.mu.Unlock()
+
+	paths := model.RepoPaths{ID: "x", Name: "x", GitDir: gitDir}
+	data, err := store.ReadBlob(t.Context(), paths, blobOID, 1<<20)
+	if err != nil {
+		t.Fatalf("first ReadBlob: %v", err)
+	}
+	if string(data) != "payload\n" {
+		t.Fatalf("first ReadBlob = %q, want payload\\n", data)
+	}
+
+	pool.mu.Lock()
+	if len(pool.all) != 1 || len(pool.free) != 1 {
+		pool.mu.Unlock()
+		t.Fatalf("pool after first read = all:%d free:%d, want 1/1", len(pool.all), len(pool.free))
+	}
+	first := pool.free[0]
+	pool.mu.Unlock()
+
+	for {
+		pool.mu.Lock()
+		allCount := len(pool.all)
+		freeCount := len(pool.free)
+		timerNil := pool.idleTimer == nil
+		pool.mu.Unlock()
+		if allCount == 0 && freeCount == 0 && timerNil {
+			break
+		}
+		if err := t.Context().Err(); err != nil {
+			t.Fatalf("idle batch process was not evicted (all=%d free=%d timerNil=%v): %v", allCount, freeCount, timerNil, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Wait for the evicted process's shutdown/reap to complete.
+	pool.evicting.Wait()
+	if first.alive() {
+		t.Fatal("evicted batch process is still alive")
+	}
+
+	// Subsequent read spawns a fresh batch process cleanly.
+	data, err = store.ReadBlob(t.Context(), paths, blobOID, 1<<20)
+	if err != nil {
+		t.Fatalf("second ReadBlob after eviction: %v", err)
+	}
+	if string(data) != "payload\n" {
+		t.Fatalf("second ReadBlob = %q, want payload\\n", data)
+	}
+	pool.mu.Lock()
+	if len(pool.all) != 1 || len(pool.free) != 1 {
+		pool.mu.Unlock()
+		t.Fatalf("pool after respawn = all:%d free:%d, want 1/1", len(pool.all), len(pool.free))
+	}
+	second := pool.free[0]
+	pool.mu.Unlock()
+	if second == first {
+		t.Fatal("expected a newly spawned batch process after idle eviction")
+	}
+}
+
+func TestBatchPoolIdleEvictionRacesWithClose(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "repo")
+	run(t, "git", "init", repo)
+	if err := os.WriteFile(filepath.Join(repo, "file.txt"), []byte("payload\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(t, "git", "-C", repo, "add", "file.txt")
+	run(t, "git", "-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+	gitDir := filepath.Join(repo, ".git")
+	blobOID := strings.TrimSpace(runOutput(t, "git", "--git-dir", gitDir, "rev-parse", "HEAD:file.txt"))
+	paths := model.RepoPaths{ID: "x", Name: "x", GitDir: gitDir}
+
+	for range 12 {
+		store := New(nil)
+		pool, err := store.getPool(gitDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pool.mu.Lock()
+		pool.idleTimeout = 10 * time.Millisecond
+		pool.mu.Unlock()
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		for range 2 {
+			go func() {
+				defer wg.Done()
+				_, _ = store.ReadBlob(t.Context(), paths, blobOID, 1<<20)
+			}()
+		}
+		wg.Wait()
+		time.Sleep(8 * time.Millisecond)
+		store.Close()
 	}
 }
